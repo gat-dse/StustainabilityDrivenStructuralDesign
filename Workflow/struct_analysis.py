@@ -1582,6 +1582,36 @@ class Member1D:
         #         roh' beziehen sich auf die statische Hoehe d des Bauteils sowie die mitwirkenden
         #         Plattenbreiten gemaess 4.1.3.3.2."
 
+        # --- CHECK_30.11.2026: Vorschlag rho_m / rho' fuer SIA 262 (104) -----------------------------------------
+        # PROBLEM: Heute gilt fuer alle Systeme roh = as_p/d (Feld unten) und rohs = as_n/ds (Stuetze oben).
+        #          - BeamSimpleSup: korrekt (as_n = obere Mindestbewehrung im Feld = Druckbewehrung).
+        #          - BeamContinuousSupEl: roh zu klein (nur Feld) und rohs zu gross (Stuetzenbewehrung statt
+        #            Druckbewehrung im Feld) -> Durchbiegung wird ueberschaetzt (sichere Seite, unwirtschaftlich).
+        # QUELLE:  Favre/Charif (1992), Gl. (24) und Bild 12: Fuer Durchlauftraeger mittlerer Zugbewehrungsgehalt
+        #          rho_m = (rho_a*l_a + rho_0*l_0 + rho_b*l_b)/l, gewichtet ueber die Laengen mit negativem bzw.
+        #          positivem Moment. rho' = Druckbewehrung im massgebenden Bereich (Feld oben); Einfluss gering.
+        # VORSCHLAG (nur rc_rec, rc_rib hat eigene roh/rohs):
+        #          Momentennullpunkte bei Gleichlast und beidseitig gleichem Stuetzenmoment M_st = alpha_m[0]*q*L^2:
+        #          xi*(1-xi) = -2*alpha_m[0]  ->  xi = (1 - sqrt(1 + 8*alpha_m[0])) / 2
+        #          SupEl (alpha_m[0] = -1/12): xi = 0.211 -> Anteil Stuetze 2*xi = 0.423, Feld 0.577
+        #          SimpleSup (alpha_m[0] = 0): xi = 0 -> rho_m = roh_feld, rohs unveraendert
+        #
+        # roh_ger, rohs_ger = self.section.roh, self.section.rohs  # Standard (SimpleSup, rc_rib)
+        # if self.section.section_type == "rc_rec" and min(self.system.alpha_m) < 0:
+        #     xi = (1 - (1 + 8 * min(self.system.alpha_m)) ** 0.5) / 2      # Momentennullpunkt / L
+        #     anteil_st = 2 * xi                                             # Laenge negatives Moment / L
+        #     roh_feld = self.section.as_p / self.section.d                  # Zugbewehrung Feld unten
+        #     roh_st = self.section.as_n / self.section.ds                   # Zugbewehrung Stuetze oben
+        #     roh_ger = (1 - anteil_st) * roh_feld + anteil_st * roh_st      # Favre/Charif Gl. (24)
+        #     rohs_ger = self.section.as_min / self.section.d                # Druckbewehrung Feld oben (Mindestbew.,
+        #                                                                    # wie in a_s_stat), bezogen auf d (4.4.3.2.5)
+        # -> anschliessend in allen f_w_ger(...)-Aufrufen unten self.section.roh / self.section.rohs
+        #    durch roh_ger / rohs_ger ersetzen (ductile und brittle, f_w_ger_2, f_w_ger_0, w_install_ger).
+        # HINWEIS: section.Faktor_ger und section.ei2 (RectangularConcrete Z. 346/373) kennen das statische
+        #          System nicht und bleiben bei roh/rohs aus dem Feld. Faktor_ger wird nur in auskommentierten
+        #          Bloecken verwendet, ei2 nur fuer Plots (opt_and_plot.py, plot_datasets_2D.py) -> kein Einfluss
+        #          auf die Bemessung.
+        # ---------------------------------------------------------------------------------------------------------
 
         if self.requirements.install == "ductile": #Lastfall häufig und w < L/350
             self.w_install = self.unit_def * (self.q_freq + self.q_per * (self.section.phi - 1))
