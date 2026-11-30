@@ -456,7 +456,7 @@ class RectangularConcrete(SupStrucRectangular):
 
     @staticmethod
     def vu_unsigned(bw, di, n, s, as_bw, d, dv, x, fck, fcd, tcd, fsk, fsd, es, dmax=32, alpha=np.pi / 4, kc=0.55):
-        rohw = as_bw / min(bw, 0.4)  # SIA 262, Zif. 5.5.2.2
+        rohw = as_bw / bw  # SIA 262, Zif. 5.5.2.2
         rohw_min = 0.001 * (fck * 1e-6 / 30) ** 0.5 * 500 / (fsk * 1e-6)  # SIA 262, Zif. 5.5.2.2 Mindestbewehrungsgehalt Bügel für Balken
         s_max = 25*s  # SIA262, Zif. 5.5.2.2 im Balken sind stets Bügel anzuodnen, deren gegenseitiger Abstand 25*dsw (Durchmesser Bewehrungstaebe) nicht übersteigt #TODO Anpassung Formel? 25*d
         if bw < 0.5:  # SIA262, Zif. 5.5.2.3 für Stegbreiten > 500 mm sind idR mehrschnittige Bügel anzuordnen
@@ -683,7 +683,7 @@ class FlatSlab2D(SupStrucRectangular):
 
     @staticmethod
     def vu_unsigned(bw, di, n, s, as_bw, d, dv, x, fck, fcd, tcd, fsk, fsd, es, dmax=32, alpha=np.pi / 4, kc=0.55):
-        rohw = as_bw / min(bw, 0.4)  # SIA 262, Zif. 5.5.2.2
+        rohw = as_bw / bw  # SIA 262, Zif. 5.5.2.2
         rohw_min = 0.001 * (fck * 1e-6 / 30) ** 0.5 * 500 / (fsk * 1e-6)  # SIA 262, Zif. 5.5.2.2 Mindestbewehrungsgehalt Bügel für Balken
         s_max = 25*s  # SIA262, Zif. 5.5.2.2 im Balken sind stets Bügel anzuodnen, deren gegenseitiger Abstand 25*dsw (Durchmesser Bewehrungstaebe) nicht übersteigt #TODO Anpassung Formel? 25*d
         if bw < 0.5:  # SIA262, Zif. 5.5.2.3 für Stegbreiten > 500 mm sind idR mehrschnittige Bügel anzuordnen
@@ -1080,7 +1080,7 @@ class RibbedConcrete(SupStrucRibbedConcrete):
             z = d - 0.85 * x / 2
             vrds = as_bw * z * fsd / np.tan(alpha)  # SIA 262, 4.3.3.4.3, (43)
             vrdc = bw * z * kc * fcd * np.sin(alpha) * np.cos(alpha)  # unit of alpha: [rad]    # SIA 262, 4.3.3.4.6, (45)
-            rohw = as_bw / min(bw, 0.4)  # SIA 262:2025, (116); as_bw ist A_sw/s, b_w auf 400 mm begrenzt
+            rohw = as_bw / bw  # SIA 262:2025, (116); as_bw ist A_sw/s
             rohw_min = 0.001 * (fck * 1e-6 / 30) ** 0.5 * 500 / (fsk * 1e-6) #Formel mit fck und fyk in MPa
             if rohw < rohw_min:
                 print("minimal reinforcement ratio of stirrups is lower than required according to SIA 262:2025, (116)")
@@ -1581,18 +1581,19 @@ class Member1D:
         # Quelle: SIA 262:2025, Ziff. 4.4.3.2.5 zu Formel (104): "Die geometrischen Bewehrungsgehalte roh und
         #         roh' beziehen sich auf die statische Hoehe d des Bauteils sowie die mitwirkenden
         #         Plattenbreiten gemaess 4.1.3.3.2."
-        #Vorschlag@tg:
-        #if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
-        if self.section.section_type == "rc_rib":
-            d_ger = self.section.d_PB
-        else:
-            d_ger = self.section.d
+
 
         if self.requirements.install == "ductile": #Lastfall häufig und w < L/350
             self.w_install = self.unit_def * (self.q_freq + self.q_per * (self.section.phi - 1))
 
             
             if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+
+                if self.section.section_type == "rc_rib":
+                    d_ger = self.section.d_PB
+                else:
+                    d_ger = self.section.d
+
                 self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
                                                            self.section.h, d_ger)
                 self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
@@ -1619,6 +1620,11 @@ class Member1D:
         elif self.requirements.install == "brittle": #Lastfall selten und w < L/500
             self.w_install = self.unit_def * (self.q_rare + self.q_per * (self.section.phi - 1))
             if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+                if self.section.section_type == "rc_rib":
+                    d_ger = self.section.d_PB
+                else:
+                    d_ger = self.section.d
+
                 self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
                                                              self.section.h, d_ger)
                 self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
@@ -1645,7 +1651,13 @@ class Member1D:
                 )
 
         self.w_use = self.unit_def * (self.q_freq - self.gk) #Lastfall häufig, aber Durchbiegung infolge veränderlicher Einwirkung und w < L/350
+
         if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+
+            if self.section.section_type == "rc_rib":
+                d_ger = self.section.d_PB
+            else:
+                d_ger = self.section.d
             self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
                                                          self.section.h, d_ger)
             self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
@@ -1668,6 +1680,11 @@ class Member1D:
 
         self.w_app = self.unit_def * self.q_per * (1 + self.section.phi)
         if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+
+            if self.section.section_type == "rc_rib":
+                d_ger = self.section.d_PB
+            else:
+                d_ger = self.section.d
             self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
                                                          self.section.h, d_ger)
             '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
