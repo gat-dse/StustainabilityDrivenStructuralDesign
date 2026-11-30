@@ -61,6 +61,7 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.2, alg="T
 
     # =========================================================================
     # FALL 1: DURCHLAUFTRÄGER (Zweistufige sequentielle Optimierung).
+    #Für Durchlaufträger gelten folgende Biegemomente: self.alpha_m = [-1/12, 1/24]  # Faktor zur Berechung des Momentes unter verteilter Last [Stütze, Feld]
     # Zuerst wird QS im Feld optimiert (h, di_xu). bh und bdi_xi -> bounds
     # Dann wird mit fixem h die Bewehrung über der Stütze optimiert (di_xo)
     # Stababstände s_xu, s_xo sind fix (aus dem Ausgangsquerschnitt)
