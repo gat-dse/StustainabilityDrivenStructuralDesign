@@ -1986,9 +1986,47 @@ class TCC(SupStrucTCC):
         # Calculate m_u of the concrete cross section alone for t=0
         # Find minimal reinforcement
         A_s = 0.002*self.b_ceff*self.h_c/2 #minimal reinforcement area lower reinforcement
+        #SIA 5.5.2.7 " In der Druckplatte ist zur Gewährleistung des Schubanschlusses immer eine ausreichende Querbewehrung anzuordnen, deren Querschnitt mindestens 0,2 % des Plattenquerschnitts betragen muss. "
+        #Die Mindestbewehrung von 0.2 % gilt für die Querbewehrung (Schubanschluss) und nicht für die Längsbewehrung.
         d = self.h_c-2e-2-0.5e-2 #effective depth of reinforcement, assume 2cm concrete cover and 1cm rebar diameter
         m_cmin = A_s * self.rebar_type.fsd * (d - A_s * self.rebar_type.fsd / (2 * self.b_ceff * fcd))
-        mr = self.b_ceff * self.h_c ** 2 / 6 * 1.3 * self.concrete_type.fctm  #cracking moment
+        mr = self.b_ceff * self.h_c ** 2 / 6 * self.concrete_type.fctm  #cracking moment
+
+        # Vorschlag_261202 (hoa): Biegewiderstand Betonplatte allein und Mindestbewehrungsbedingung
+        # ------------------------------------------------------------------------------------------------------------
+        # Probleme der aktuellen Umsetzung:
+        #   1. d = h_c - 25 mm entspricht einer UNTEREN Lage; im __init__ ist aber ein MITTIGES Netz angenommen
+        #      (rebar_d / rebar_s) -> d ~ h_c/2.
+        #   2. A_s = 0.2 % * b * h/2 (SIA 262 5.5.2.7, Querbewehrung Schubanschluss) passt nicht zum Netz im __init__.
+        #      Konsistenter: tatsaechlich angenommenes Netz verwenden. ACHTUNG: self.rebar_d / self.rebar_s werden im
+        #      __init__ erst NACH self.calc_mu() gesetzt -> Reihenfolge im __init__ anpassen.
+        #   3. m_r ist kein Tragwiderstand. Richtig ist die BEDINGUNG m_c >= m_r (Bewehrung muss das Rissmoment
+        #      aufnehmen koennen, sonst sproedes Versagen beim Reissen; SIA 262 5.5.3.2 / Gebrauchstauglichkeit).
+        #      Fuer diese Bedingung ist der obere Fraktilwert massgebend: f_ctd = k_t * 1.3 * f_ctm, k_t = 1/(1+0.5*t).
+        #   4. max(mu[0], ...) ist in Laengsrichtung nicht zulaessig: die Platte allein ersetzt den Verbundtraeger nicht
+        #      (Bsp. h_c = 100 mm, Netz 8/150, l = 4 m: m_Ed,fi = 14.3 kNm/m >> m_R,fi = 7.8 kNm/m).
+        #      Sinnvoll ist der Plattennachweis nur QUER zu den Rippen ueber a_ribs (Lignum 3.1 A.4.7).
+        #
+        # Vorschlag Code:
+        # # Biegewiderstand der Betonplatte allein mit dem angenommenen Netz (mittig, eine Richtung)
+        # a_s = np.pi * self.rebar_d**2 / 4 / self.rebar_s * self.b_ceff   # [m2] eine Richtung
+        # d   = self.h_c / 2                                                 # mittiges Netz
+        # x   = a_s * self.rebar_type.fsd / (self.b_ceff * fcd)
+        # m_c = a_s * self.rebar_type.fsd * (d - x / 2)                      # [Nm]
+        #
+        # # Rissmoment (SIA 262: f_ctd = k_t * 1.3 * f_ctm fuer Mindestbewehrung, k_t = 1/(1+0.5*t))
+        # k_t = 1 / (1 + 0.5 * self.h_c)
+        # mr  = self.b_ceff * self.h_c**2 / 6 * k_t * 1.3 * self.concrete_type.fctm
+        #
+        # # Mindestbewehrungsbedingung: m_c >= m_r
+        # self.min_reinf_ok = m_c >= mr
+        # # KEIN max(mu[0], ...): Zeile "mu[0] = max(...)" unten entfernen.
+        #
+        # Kontrolle (C25/30, f_ctm = 2.6, f_cd = 16.5, f_sd = 435 N/mm2, h_c = 80 mm, b = 1 m):
+        #   m_r = 1.07e6 mm3 * 0.96 * 1.3 * 2.6 = 3.5 kNm/m
+        #   Netz 6/150 (188 mm2/m), d = 40 mm: m_c = 3.1 kNm/m < 3.5 -> Bedingung NICHT erfuellt
+        #   Netz 8/150 (335 mm2/m), d = 40 mm: m_c = 5.2 kNm/m > 3.5 -> Bedingung erfuellt
+        # ------------------------------------------------------------------------------------------------------------
 
         # LIGNUM-VERGLEICH: [FRAGWUERDIG] in Lignum nicht vorgesehen. Hier wird der Widerstand des Verbundquerschnitts
         # durch den Biegewiderstand der Betonplatte allein (Mindestbewehrung bzw. Rissmoment) ersetzt, falls dieser
