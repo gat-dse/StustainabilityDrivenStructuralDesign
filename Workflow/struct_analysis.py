@@ -1758,11 +1758,6 @@ class Member1D:
         qs_class_erf = self.system.qs_cl_erf  # z.B. [0, 2]
         qs_class_vorh = [self.section.qs_class_n, self.section.qs_class_p]
 
-        # Beim Plattenbalken ist der Steg nachzuweisen, nicht die Platte. mu_max und mu_min stammen
-        # aus calc_mu_pb. Rissmoment, Druckzonenhoehe, statische Hoehe und Querkraftwiderstand muessen
-        # ebenfalls die Groessen des Plattenbalkens sein (Index PB bzw. pb). Vorher wurden hier die
-        # Groessen der Platte verwendet; insbesondere blieb der Querkraftwiderstand der Rippe (vu_PB_p,
-        # vu_PB_n) ungenutzt, womit qu fuer rc_rib falsch ermittelt wurde.
         rippe = self.section.section_type == "rc_rib"
         if rippe:
             vu_p, vu_n = self.section.vu_PB_p, self.section.vu_PB_n

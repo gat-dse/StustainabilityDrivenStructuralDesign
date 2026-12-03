@@ -1,5 +1,6 @@
 from scipy.optimize import direct
 import struct_analysis
+import struct_optimization  # h_min_schall (minimum height for sound insulation)
 from scipy.optimize import basinhopping, Bounds  # import Minimierungsfunktion aus dem SyiPy-Paket
 from scipy.optimize import minimize  # import Minimierungsfunktion aus dem SyiPy-Paket
 import numpy as np
@@ -43,16 +44,7 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.16, alg="
 
 
     #define bound for height depending on Schallschutzanforderung
-    if m.floorstruc.name == 'massiv':
-        h_min_schall = 0.16
-        bh = (max(0.08, m.section.hmin_c, h_min_schall), 0.8)  # h_max_dynamisch)
-
-    elif m.floorstruc.name == 'Schuettung':
-        h_min_schall = 0.13
-        bh = (max(0.08, m.section.hmin_c, h_min_schall), 0.8)  # h_max_dynamisch)
-
-    else:
-        bh = (max(0.08, m.section.hmin_c), 0.8)  # h_max_dynamisch)
+    bh = (max(0.08, m.section.hmin_c, struct_optimization.h_min_schall(m.floorstruc)), 0.8)  # h_max_dynamisch)
 
 
     # define bounds of variables
