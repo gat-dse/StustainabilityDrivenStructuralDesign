@@ -31,8 +31,8 @@ DEFAULTS = {
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
     "optima": ["GWP"],          # "GWP" (min. GWP), "h" (min. height); several possible; wd_rec ignores this
     "g2k": 0.75e3,              # n.t. Einbauten [N/m2]
-    "qk": 2e3,                  # Nutzlast [N/m2]
-    "use": "Wohnen",            # building use (Nutzung), only a label in the results; qk must fit it
+    "qk": 2e3,                  # Nutzlast [N/m2] "2e3" für "Wohnen" or "3e3" für "Buero"
+    "use": "Wohnen",            # building use (Nutzung), only a label in the results; qk must fit it, "Wohnen" or "Buero"
     "min_max_only": True,       # True: per strength class 2 sections: "minmin" (lowest GWP product with MIN_MAX = 1
                                 # + lowest GWP rebar / board) and "maxmax" (highest + highest); a class with only
                                 # 1 product has no minmin / maxmax (only mean). False: every product x every
@@ -51,12 +51,12 @@ DEFAULTS = {
 # crsec_type | floor (definitions in 261203_floors.py, allowed combinations see ALLOWED_FLOORS)
 # "rc_rec"   | "massiv", "Schuettung", "massiv_Anhydrit", "Schuettung_Anhydrit"
 # "rc_rib"   | "Schuettung", "massiv", "Schuettung_Anhydrit", "massiv_Anhydrit"
-# "wd_rec"   | sound "mind": "Vollholz_Zement", "Vollholz_Anhydrit" / sound "erh": "Vollholz", "Vollholz_Anhydrit"
+# "wd_rec"   | "Vollholz", "Vollholz_Anhydrit"
 # "wd_rib"   | "Hohlkasten", "Hohlkasten_Anhydrit"
 RUNS = [
     {"crsec_type": "rc_rec", "floor": "massiv", "max_iter": 10},
     {"crsec_type": "rc_rib", "floor": "Schuettung", "max_iter": 10},
-    {"crsec_type": "wd_rec", "floor": "Vollholz_Zement", "max_iter": 10},
+    {"crsec_type": "wd_rec", "floor": "Vollholz", "max_iter": 10},
     {"crsec_type": "wd_rib", "floor": "Hohlkasten", "max_iter": 10},
     # {"crsec_type": "rc_rec", "floor": "massiv", "sound": "erh"},
     # {"crsec_type": "rc_rec", "floor": "massiv", "system": "Continuous 1D"},
@@ -115,12 +115,11 @@ OPTIMA = ["GWP", "h"]
 # floor structures (from 261203_floors.py) that fit a cross-section type:
 #   Hohlkasten only with wd_rib (insulation lies within the box -> h_Floor is reduced by h_ins)
 #   wd_rib only with Hohlkasten (REI60 requires the Steinwolle, see 261203_floors.py)
-#   "Vollholz_Zement" exists only in FLOORS_mind, "Vollholz" only in FLOORS_erh (checked in check_run)
-#   HBV_* and Stahlverbund_* are not assigned yet (no cross-section type for them)
+#   HBV, HBV_Anhydrit, Stahlverbund, Stahlverbund_Anhydrit are not assigned yet (no cross-section type for them)
 ALLOWED_FLOORS = {
     "rc_rec": ["massiv", "Schuettung", "massiv_Anhydrit", "Schuettung_Anhydrit"],
     "rc_rib": ["Schuettung", "massiv", "Schuettung_Anhydrit", "massiv_Anhydrit"],
-    "wd_rec": ["Vollholz_Zement", "Vollholz", "Vollholz_Anhydrit"],
+    "wd_rec": ["Vollholz", "Vollholz_Anhydrit"],
     "wd_rib": ["Hohlkasten", "Hohlkasten_Anhydrit"],
 }
 ALLOWED_KEYS = set(DEFAULTS) | {"crsec_type", "floor", "mat_names", "label"}
@@ -499,7 +498,8 @@ def best_rows(run, run_rows):
                     else:
                         out.append(with_identification(
                             {"member_id": None, "criterion": criterion, "optimum": optimum, "variant": variant},
-                            count, NO_SECTION) | {"run_nr": run["nr"], "feasible": False, "l_tot [m]": length})
+                            count, NO_SECTION) | {"label": run["label"], "run_nr": run["nr"], "feasible": False,
+                                                  "l_tot [m]": length, "floor": run["floor"], "sound": run["sound"]})
     return out
 
 

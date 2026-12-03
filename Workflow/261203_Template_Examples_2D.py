@@ -421,7 +421,8 @@ def best_rows(run, run_rows):
                     else:
                         out.append(with_identification(
                             {"member_id": None, "criterion": criterion, "optimum": optimum, "variant": variant},
-                            count, NO_SECTION) | {"run_nr": run["nr"], "feasible": False, "l_tot [m]": length})
+                            count, NO_SECTION) | {"label": run["label"], "run_nr": run["nr"], "feasible": False,
+                                                  "l_tot [m]": length, "floor": run["floor"], "sound": run["sound"]})
     return out
 
 
