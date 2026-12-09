@@ -93,6 +93,14 @@ def opt_rc_rec_tpe(m, bounds, add_arg, to_opt, max_iter):
             return 1e20
 
     study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=42))
+    # CHECK_03.12.2026 -- Vorschlag: h, di_xu, di_xo, di_yu, di_yo werden hier bereits GEMEINSAM optimiert.
+    #   Ohne multivariate=True zieht TPE aber jede Variable unabhaengig; die Kopplung h <-> Bewehrung wird nicht
+    #   gelernt. Vorschlag (wie 1D):
+    # study = optuna.create_study(direction="minimize",
+    #                             sampler=optuna.samplers.TPESampler(seed=42, multivariate=True))
+    #   Mit 5 Variablen ggf. n_trials erhoehen (z.B. 3 * max_iter).
+    #   Hinweis: Nur mit alg="TPE" gilt die Durchmesserliste BEWEHRUNG_D. Default von opt_rc_rec ist "basinhoppin"
+    #   (kontinuierliche Durchmesser, nicht auf vorhandene Stäbe gerundet) -> Aufrufe auf alg="TPE" pruefen.
 
     # start point: h = L/25 (as 1D), diameters closest to the initial cross-section
     n_steps = round((min(max(m.li_max / 25, bh[0]), bh[1]) - bh[0]) / 0.01)
@@ -154,14 +162,7 @@ def rc_rqs2d(var, add_arg):
     penalty2 = 1e6 * max(d1, d2, d3, 0)
 
     # define penalty3, if SLS2 (vibrations) are not fulfilled
-    pen_a = member.a_ed - member.requirements.a_cd  # Grössenordnung 1e-2
-    pen_w = member.wf_ed - member.requirements.w_f_cdr1 * member.r1  # HBT S. 48. r2 wird gleich 1 gesetzt
-    # (Störungen im benachbarten Feld akzeptiert)  # Grössenordnung 1e-5
-    pen_v = member.ve_ed - member.ve_cd  # Grössenordnung 1e-3
-    if member.f1 < member.requirements.f1:
-        penalty3 = max(pen_a * 1e2, pen_w * 1e5, pen_v * 1e3, 0)
-    else:
-        penalty3 = max(pen_w * 1e5, pen_v * 1e3, 0)
+    # CHECK_09.12.2026: für Betonplatten (FlatSlab2D) wird kein Schwingungsnachweis geführt (f1 = None)
     penalty3 = 0
     # define penalty4, if fire resistance is not fulfilled
     member.get_fire_resistance()

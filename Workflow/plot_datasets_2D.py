@@ -170,6 +170,9 @@ def plot_dataset(length_x,length_y, support, database_name, criteria, optima, fl
                     else:
                         opt_member = struct_analysis.Member2D(opt_section, sys, i[1], requirements, g2k, qk)
                         failed = struct_optimization.failed_checks(opt_member)
+                        if failed:
+                            print(f"Warning: optimized {crsec_type} section for span {lx} x {ly} m includes "
+                                  f"failed_checks {failed} -> not in plots / Members output")
                     # section that fails a verification: only in results (feasible = False), not in plots / Members_*.xlsx
                     members.append(None if failed else opt_member)
                     if results is not None:

@@ -685,7 +685,7 @@ class FlatSlab2D(SupStrucRectangular):
     def vu_unsigned(bw, di, n, s, as_bw, d, dv, x, fck, fcd, tcd, fsk, fsd, es, dmax=32, alpha=np.pi / 4, kc=0.55):
         rohw = as_bw / bw  # SIA 262, Zif. 5.5.2.2
         rohw_min = 0.001 * (fck * 1e-6 / 30) ** 0.5 * 500 / (fsk * 1e-6)  # SIA 262, Zif. 5.5.2.2 Mindestbewehrungsgehalt Bügel für Balken
-        s_max = 25*s  # SIA262, Zif. 5.5.2.2 im Balken sind stets Bügel anzuodnen, deren gegenseitiger Abstand 25*dsw (Durchmesser Bewehrungstaebe) nicht übersteigt #TODO Anpassung Formel? 25*d
+        s_max = 25*di  # SIA262, Zif. 5.5.2.2 im Balken sind stets Bügel anzuodnen, deren gegenseitiger Abstand 25*dsw (Durchmesser Bewehrungstaebe) nicht übersteigt
         if bw < 0.5:  # SIA262, Zif. 5.5.2.3 für Stegbreiten > 500 mm sind idR mehrschnittige Bügel anzuordnen
             n_min = 2
         else:
@@ -1535,25 +1535,29 @@ class Member1D:
         self.floorstruc = floorstruc
         self.requirements = requirements
         self.li_max = self.system.li_max
-        self.g0k = self.section.g0k #[N/m]
-        self.g0k_b  = self.section.g0k_b #[N/m2]
-        self.g1k = self.floorstruc.gk_area #[N/m2]
-        self.g2k = g2k #[N/m2]
-        self.gk = self.g0k + self.g1k * self.section.b + self.g2k * self.section.b #[N/m']
-        self.qk_area = qk #[N/m2] Nutzlast pro Flächeneineheit (Eingabewert)
-        self.qk = qk * self.section.b #[N/m']
-        self.psi = [psi0, psi1, psi2]
-        self.q_rare = self.gk + self.qk  #mit qk als Leiteinwirkung [N/m']
-        self.q_freq = self.gk + self.psi[1] * self.qk # [N/m']
-        self.q_per = self.gk + self.psi[2] * self.qk # [N/m']
-        self.q_gzt = 1.35*self.gk + 1.5*self.qk # [N/m']
+
+        # Einwirkungen und Lastkombinationen
+        self.g0k = self.section.g0k #Eigengelast in [N/m]
+        self.g0k_b  = self.section.g0k_b #Eigenlast in [N/m2]
+        self.g1k = self.floorstruc.gk_area #Auflast Bodenaufbau in [N/m2]
+        self.g2k = g2k # Auflast Trennwände in [N/m2]
+        self.gk = self.g0k + self.g1k * self.section.b + self.g2k * self.section.b #Total ständige Lasten in [N/m']
+        self.qk_area = qk #Nutzlast pro Flächeneineheit in [N/m2]
+        self.qk = qk * self.section.b # Nutzlast pro Laufmeter in [N/m']
+        self.psi = [psi0, psi1, psi2] #Lastebeiwerte
+        self.q_rare = self.gk + self.qk  #Lastfall selten mit qk als Leiteinwirkung [N/m']
+        self.q_freq = self.gk + self.psi[1] * self.qk #Lastfall häufig [N/m']
+        self.q_per = self.gk + self.psi[2] * self.qk #Lastfall quasi-ständig [N/m']
+        self.q_gzt = 1.35*self.gk + 1.5*self.qk #Lastfall GZT [N/m']
+
+        #Schnittkräfte
         self.mEd_n = self.system.alpha_m[0] * self.q_gzt * self.system.l_tot ** 2
         self.mEd_p = self.system.alpha_m[1] * self.q_gzt * self.system.l_tot ** 2
         self.vEd = max(self.system.alpha_v[0] , self.system.alpha_v[1]) * self.q_gzt * self.system.l_tot
         self.m = self.q_per / 10 # [kg/m'] Masse pro Querschnittsbreite
-        self.w_install_adm = self.system.li_max / self.requirements.lw_install
-        self.w_use_adm = self.system.li_max / self.requirements.lw_use
-        self.w_app_adm = self.system.li_max / self.requirements.lw_app
+        self.w_install_adm = self.system.li_max / self.requirements.lw_install #Zulässige Durchbiegung Grenzzustand Funktionstüchtigkeit (SIA260, Tab. 3)
+        self.w_use_adm = self.system.li_max / self.requirements.lw_use  #Zulässige Durchbiegung Grenzzustand Funktionstüchtigkeit, Nutzung und Betrieb / Komfort, Lastfall häufig (SIA260, Tab. 3)
+        self.w_app_adm = self.system.li_max / self.requirements.lw_app  #Zulässige Durchbiegung Grenzzustand Aussehen, Lastfall häufig (SIA260, Tab. 3)
         self.qu = self.calc_qu()
         self.mkd_n = self.system.alpha_m[0] * (self.gk + self.qk) * self.system.l_tot ** 2
         self.mkd_p = self.system.alpha_m[1] * (self.gk + self.qk) * self.system.l_tot ** 2
@@ -1572,168 +1576,132 @@ class Member1D:
         # calculation of deflections uncracked (plus cracked for concrete sections self.section.section_type[0:2] = rc))
         section_material = self.section.section_type[0:2]
         self.unit_def = self.system.alpha_w * self.system.l_tot ** 4 / self.section.ei1  # deflection for q = 1, phi = 0
-        # --- Aenderung 25.11.2026 -------------------------------------------------------------------------
-        # VORHER: alle f_w_ger(...)-Aufrufe in diesem Block riefen mit  self.section.d  auf.
-        #         Beim Plattenbalken ist self.section.d die statische Hoehe der PLATTE, waehrend roh und rohs
-        #         in RibbedConcrete (Z. 866/867) auf den STEG bezogen sind. (h/d)^3 wurde damit aus zwei
-        #         unvereinbaren Groessen gebildet.
-        # NEU:    d_ger = d_PB beim Plattenbalken, sonst unveraendert self.section.d.
-        # Quelle: SIA 262:2025, Ziff. 4.4.3.2.5 zu Formel (104): "Die geometrischen Bewehrungsgehalte roh und
-        #         roh' beziehen sich auf die statische Hoehe d des Bauteils sowie die mitwirkenden
-        #         Plattenbreiten gemaess 4.1.3.3.2."
 
-        # --- CHECK_30.11.2026: Vorschlag rho_m / rho' fuer SIA 262 (104) -----------------------------------------
-        # PROBLEM: Heute gilt fuer alle Systeme roh = as_p/d (Feld unten) und rohs = as_n/ds (Stuetze oben).
-        #          - BeamSimpleSup: korrekt (as_n = obere Mindestbewehrung im Feld = Druckbewehrung).
-        #          - BeamContinuousSupEl: roh zu klein (nur Feld) und rohs zu gross (Stuetzenbewehrung statt
-        #            Druckbewehrung im Feld) -> Durchbiegung wird ueberschaetzt (sichere Seite, unwirtschaftlich).
-        # QUELLE:  Favre/Charif (1992), Gl. (24) und Bild 12: Fuer Durchlauftraeger mittlerer Zugbewehrungsgehalt
-        #          rho_m = (rho_a*l_a + rho_0*l_0 + rho_b*l_b)/l, gewichtet ueber die Laengen mit negativem bzw.
-        #          positivem Moment. rho' = Druckbewehrung im massgebenden Bereich (Feld oben); Einfluss gering.
-        # VORSCHLAG (nur rc_rec, rc_rib hat eigene roh/rohs):
-        #          Momentennullpunkte bei Gleichlast und beidseitig gleichem Stuetzenmoment M_st = alpha_m[0]*q*L^2:
-        #          xi*(1-xi) = -2*alpha_m[0]  ->  xi = (1 - sqrt(1 + 8*alpha_m[0])) / 2
-        #          SupEl (alpha_m[0] = -1/12): xi = 0.211 -> Anteil Stuetze 2*xi = 0.423, Feld 0.577
-        #          SimpleSup (alpha_m[0] = 0): xi = 0 -> rho_m = roh_feld, rohs unveraendert
+        # ------------------------------Durchbiegung für Betonquerschnitte nach SIA262:2025----------------------------------------
+
+
+        # SIA 262:2025, Ziff. 4.4.3.2 "Begrenzung der Durchbiegungen", Text zu Gl. (103) und (104):
+        #   "Ein unterer Grenzwert ergibt sich für die Annahme des ungerissenen Zustands und ein oberer Grenzwert
+        #    für die Annahme des vollständig gerissenen Zustands des Tragwerks."
+        #   (103) ungerissen, Md < Mr:      w = wc * (1 + phi)                                  -> w_install, w_use, w_app
+        #   (104) weitgehend gerissen:      w = (1-20*rho')/(10*rho^0.7) * (0.75+0.1*phi) * (h/d)^3 * wc
+        #                                                                                   -> w_install_ger, w_use_ger, w_app_ger
+        #   "Die tatsächlich zu erwartenden Durchbiegungen liegen deshalb im Allgemeinen zwischen den durch die
+        #    Gleichungen (103) und (104) definierten Werten."
+        # Bei hohen Bewehrungsgehalten (phi = 2: ab rho ~ 1.0-1.5 %, je nach h/d) wird (104) kleiner als (103).
+        # Die gerissene Durchbiegung wird deshalb nach unten auf den ungerissenen Wert (103) begrenzt: w_ger = max((103), (104)) -------------------
+
+
+        # SIA 262:2025, 4.4.3.2.5, Formel (104), Durchbiegung im weitgehend gerissenen Zustand:
+        #     w = (1 - 20*rho') / (10*rho^0.7) * (0.75 + 0.1*phi) * (h/d)^3 * wc
+        #   roh_ger  = rho  = geometrischer Gehalt der ZUGbewehrung    = As  / (b*d)
+        #   rohs_ger = rho' = geometrischer Gehalt der DRUCKbewehrung  = As' / (b*d)
+        #   Beide beziehen sich auf die statische Hoehe d und die mitwirkende Breite b (4.1.3.3.2).
+        #   Wirkung: groesseres rho  -> kleinere Durchbiegung (steiferer gerissener Querschnitt),
+        #            groesseres rho' -> kleinere Durchbiegung (Faktor 1 - 20*rho').
+        # Massgebender Querschnitt = Feldmitte (Wortlaut SIA). Bewusst konservativ: kein Mittelwert rho_m aus Feld-
+        # und Stuetzenbewehrung (Favre/Charif 1992, Gl. 24), d.h. die meist staerkere Stuetzenbewehrung zaehlt nicht.
         #
-        # roh_ger, rohs_ger = self.section.roh, self.section.rohs  # Standard (SimpleSup, rc_rib)
-        # if self.section.section_type == "rc_rec" and min(self.system.alpha_m) < 0:
-        #     xi = (1 - (1 + 8 * min(self.system.alpha_m)) ** 0.5) / 2      # Momentennullpunkt / L
-        #     anteil_st = 2 * xi                                             # Laenge negatives Moment / L
-        #     roh_feld = self.section.as_p / self.section.d                  # Zugbewehrung Feld unten
-        #     roh_st = self.section.as_n / self.section.ds                   # Zugbewehrung Stuetze oben
-        #     roh_ger = (1 - anteil_st) * roh_feld + anteil_st * roh_st      # Favre/Charif Gl. (24)
-        #     rohs_ger = self.section.as_min / self.section.d                # Druckbewehrung Feld oben (Mindestbew.,
-        #                                                                    # wie in a_s_stat), bezogen auf d (4.4.3.2.5)
-        # -> anschliessend in allen f_w_ger(...)-Aufrufen unten self.section.roh / self.section.rohs
-        #    durch roh_ger / rohs_ger ersetzen (ductile und brittle, f_w_ger_2, f_w_ger_0, w_install_ger).
-        # HINWEIS: section.Faktor_ger und section.ei2 (RectangularConcrete Z. 346/373) kennen das statische
-        #          System nicht und bleiben bei roh/rohs aus dem Feld. Faktor_ger wird nur in auskommentierten
-        #          Bloecken verwendet, ei2 nur fuer Plots (opt_and_plot.py, plot_datasets_2D.py) -> kein Einfluss
-        #          auf die Bemessung.
-        # ---------------------------------------------------------------------------------------------------------
+        # rc_rec (Feldmitte: Zug unten, Druck oben):
+        #   roh_ger  = as_p / d    Feld unten (Lage 1)
+        #   rohs_ger = Feld oben / d
+        #     - BeamSimpleSup (kein Stuetzmoment): as_n = obere Lage 4 (max(8 mm, Mindestbewehrung))
+        #     - BeamContinuousSupEl (Stuetzmoment): as_min, weil die Stuetzenbewehrung as_n nur ueber den
+        #       Stuetzbereichen liegt; im Feld oben liegt nur die Mindestbewehrung (gleiche Annahme wie a_s_stat).
+        # rc_rib: d_ger = d_PB beim Plattenbalken, sonst unveraendert self.section.d (eigene Definition in RibbedConcrete, bezogen auf d_PB).
+        #         Quelle: SIA 262:2025, Ziff. 4.4.3.2.5 zu Formel (104): "Die geometrischen Bewehrungsgehalte roh und
+        #                 roh' beziehen sich auf die statische Hoehe d des Bauteils sowie die mitwirkenden
+        #                 Plattenbreiten gemaess 4.1.3.3.2."
+        # d_ger = statische Hoehe d in (h/d)^3 von (104): rc_rib Steg (d_PB), sonst section.d. Holz: None.
 
-        if self.requirements.install == "ductile": #Lastfall häufig und w < L/350
-            self.w_install = self.unit_def * (self.q_freq + self.q_per * (self.section.phi - 1))
 
-            
+        roh_ger, rohs_ger, d_ger = None, None, None         # Holz (wd_*): kein (104) -> None (wird nicht verwendet; Holzquerschnitte haben kein roh/rohs).
+        if section_material == "rc":
+            roh_ger, rohs_ger = self.section.roh, self.section.rohs
+            if self.section.section_type == "rc_rib":
+                d_ger = self.section.d_PB
+            else:
+                d_ger = self.section.d
+        if self.section.section_type == "rc_rec":
+            roh_ger = self.section.as_p / self.section.d #Für die Durchbiegung ist gemäss SIA262, (104) jeweils der Bewehrungsgehalt im Feld massgebend
+            if min(self.system.alpha_m) < 0: #Für Durchlaufträger gilt:
+                rohs_ger = self.section.as_min / self.section.d #Bewehrung im Feld oben entspricht der Mindestbewehrung, as_n ist für den Durchlafutrgäer die obere Bewehrung über der Stütze
+            else: #Für Einfeldträger
+                rohs_ger = self.section.as_n / self.section.d #Bewehrung im Feld oben entspricht der oberen Bewehrung as_n
+        self.roh_ger, self.rohs_ger = roh_ger, rohs_ger  # fuer Kontrolle / Ausgabe
+        # ------------------------------------------------------------------------------------------------------------------------------
+
+        #--------------------Grenzzustand "Funktionstüchtigkeit, Einbauten mit duktilem Verhalten"-----------------------------------
+        if self.requirements.install == "ductile": #Lastfall häufig und w < L/350 (1)
+            #aus SIA260, Tab. 3: (1) Durchbiegung infolge der Einwirkungen und Langzeitwirkungen nach dem Einbau aller sekundären Bauteile und der technischen Ausrüstung.
+            self.w_install = self.unit_def * ((self.q_freq - self.gk) + self.q_per * self.section.phi)
+
+            # Detaillierte Berechnung Durchbiegung Beton
             if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+                self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger) #Faktor für gerissene Durchbiegung nach SIA262 (104) für phi = 2 (Langzeit)
+                self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger) #Faktor für gerissene Durchbiegung nach SIA262 (104) für phi = 0 (Kurzzeit)
 
-                if self.section.section_type == "rc_rib":
-                    d_ger = self.section.d_PB
-                else:
-                    d_ger = self.section.d
+                self.w_install_ger_104 = self.unit_def * (
+                        self.q_per * self.f_w_ger_2
+                        + (self.q_freq - self.gk) * self.f_w_ger_0
+                        - self.q_per * self.f_w_ger_0)
+                #SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+                self.w_install_ger = max(self.w_install_ger_104, self.w_install)
 
-                self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                           self.section.h, d_ger)
-                self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
-                                                             self.section.h, d_ger)
 
-                ''''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-                self.f_w_ger = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                           self.section.h, self.section.d)
-                self.w_install_ger = self.unit_def * self.q_freq * min(10.0, max(3.4, self.section.Faktor_ger))  #SIA262:2025, Formel (104), wobei fger immer grösser 3.4 sein muss.
-                '''
-                #Detaillierte Berechnung gerissene Durchbiegung Langzeit
-                self.w_install_ger = self.unit_def * (
-                        self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                                 self.section.h, d_ger)
-                        + (self.q_freq - self.q_per) * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs,
-                                                                                   0, self.section.h, d_ger)  
-                        # Aenderung 25.11.2026 -- VORHER: - self.q_per
-                        # Abgezogen wird die beim Einbau bereits vorhandene sofortige Durchbiegung
-                        # unter q_per. Im gerissenen Zustand ist diese q_per*f(0) und nicht q_per*1.0;
-                        # der Faktor 1.0 gilt nur im ungerissenen Zustand (vgl. self.w_install).
-                        - self.q_per * self.f_w_ger_0
-                )
 
+        # --------------------Grenzzustand "Funktionstüchtigkeit, Einbauten mit sprödem Verhalten"------------------------------------
         elif self.requirements.install == "brittle": #Lastfall selten und w < L/500
-            self.w_install = self.unit_def * (self.q_rare + self.q_per * (self.section.phi - 1))
+            # aus SIA260, Tab. 3: (1) Durchbiegung infolge der Einwirkungen und Langzeitwirkungen nach dem Einbau aller sekundären Bauteile und der technischen Ausrüstung.
+            self.w_install = self.unit_def * ((self.q_rare - self.gk) + self.q_per * self.section.phi)
+
+            # Detaillierte Berechnung Durchbiegung Beton
             if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
-                if self.section.section_type == "rc_rib":
-                    d_ger = self.section.d_PB
-                else:
-                    d_ger = self.section.d
+                self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
+                self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger)
+                self.w_install_ger_104 = self.unit_def * (
+                        self.q_per * self.f_w_ger_2
+                        + (self.q_rare - self.gk) * self.f_w_ger_0
+                        - self.q_per * self.f_w_ger_0)
+                #SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+                self.w_install_ger = max(self.w_install_ger_104, self.w_install)
 
-                self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                             self.section.h, d_ger)
-                self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
-                                                             self.section.h, d_ger)
-                
-                '''
-                # Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-                self.f_w_ger = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                           self.section.h, self.section.d)
-                self.w_install_ger = self.unit_def * self.q_rare * min(10.0, max(3.4, self.section.Faktor_ger)) # SIA262:2025, Formel (104)
-                '''
-
-                # Detaillierte Berechnung gerissene Durchbiegung Langzeit
-                self.w_install_ger = self.unit_def * (
-                        self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                                 self.section.h, d_ger)
-                        + (self.q_rare - self.q_per) * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs,
-                                                                                   0, self.section.h, d_ger)
-                        # Aenderung 25.11.2026 -- VORHER: - self.q_per
-                        # Abgezogen wird die beim Einbau bereits vorhandene sofortige Durchbiegung
-                        # unter q_per. Im gerissenen Zustand ist diese q_per*f(0) und nicht q_per*1.0;
-                        # der Faktor 1.0 gilt nur im ungerissenen Zustand (vgl. self.w_install).
-                        - self.q_per * self.f_w_ger_0
-                )
-
-        self.w_use = self.unit_def * (self.q_freq - self.gk) #Lastfall häufig, aber Durchbiegung infolge veränderlicher Einwirkung und w < L/350
+        #--------------------Grenzzustand "Nutzung und Betrieb" / "Komfort"------------------------------------
+        self.w_use = self.unit_def * (self.q_freq - self.gk) #Lastfall häufig, w < L/350
+        # aus SIA260, Tab. 3: (3) Durchbiegung infolge der veränderlichen Einwirkungen.
 
         if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+            self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
+            self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger)
 
-            if self.section.section_type == "rc_rib":
-                d_ger = self.section.d_PB
-            else:
-                d_ger = self.section.d
-            self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                         self.section.h, d_ger)
-            self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
-                                                         self.section.h, d_ger)
+            #Detaillierte Berechnung Durchbiegung Beton
+            self.w_use_ger_104 = self.unit_def * ((self.q_freq - self.gk) * self.f_w_ger_0)
+            # SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+            self.w_use_ger = max(self.w_use_ger_104, self.w_use)
 
-            '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-            self.f_w_ger = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                       self.section.h, self.section.d)
-            self.w_use_ger = self.unit_def * self.q_freq * min(10.0, max(3.4, self.section.Faktor_ger)) # SIA262:2025, Formel (104)
-            '''
-            #Detaillierte Berechnung gerissene Durchbiegung
-            self.w_use_ger = self.unit_def * (
-                    # Aenderung 25.11.2026 -- VORHER: (self.q_freq - self.q_per)
-                    # Lastanteil an die ungerissene Variante w_use angeglichen, die mit
-                    # (q_freq - gk) = psi1*qk rechnet. SIA 260:2013, Anhang A, Tabelle 3,
-                    # Fussnote 3: "Durchbiegung infolge der veraenderlichen Einwirkungen."
-                    (self.q_freq - self.gk) * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
-                                                                             self.section.h, d_ger)
-            )
-
+        # --------------------Grenzzustand "Aussehen" --------------------------------------------------------
         self.w_app = self.unit_def * self.q_per * (1 + self.section.phi)
+
         if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+            self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
 
-            if self.section.section_type == "rc_rib":
-                d_ger = self.section.d_PB
-            else:
-                d_ger = self.section.d
-            self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                         self.section.h, d_ger)
-            '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-            self.f_w_ger = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                       self.section.h, self.section.d)
-            self.w_app_ger = self.unit_def * self.q_per * min(10.0, max(3.4, self.section.Faktor_ger))  # SIA262:2025, Formel (104)
-            '''
+            # Detaillierte Berechnung Durchbiegung Beton
+            self.w_app_ger_104 = self.unit_def * (self.q_per * self.f_w_ger_2)
+            # SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+            self.w_app_ger = max(self.w_app_ger_104, self.w_app)
 
-            # Detaillierte Berechnung gerissene Durchbiegung
-            self.w_app_ger = self.unit_def * (
-                    self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                             self.section.h, d_ger)
-            )
 
+        # Berechnung GWP total (Sturktur + Bodenaufbau) in kgCO2-eq/m2
         self.co2 = system.l_tot * (self.floorstruc.co2_Floor + self.section.co2)
         self.co2_a = system.l_tot * (self.floorstruc.co2_a_Floor  + self.section.co2/60)
 
-        # calculation first frequency (uncracked cross-section, method for cracked cross-section is not implemented jet)
-        self.f1 = self.calc_f1()
+        # calculation first frequency for timber cross sections
+        section_material = self.section.section_type[0:2]
+        if section_material == "wd":
+            self.f1 = self.calc_f1()
+        else:
+            self.f1 = None
+
         # calculation of further vibration criteria for wooden cross-sections
         section_material = self.section.section_type[0:2]
         if section_material == "wd":
@@ -1764,107 +1732,39 @@ class Member1D:
         else:
             vu_p, vu_n = self.section.vu_p, self.section.vu_n
 
-        if min(alpha_m) >= 0 or abs(alpha_m[1]) >= abs(alpha_m[0]):
-            if qs_class_vorh[1] <= qs_class_erf[1]:
-                # if cross-section fulfills the ductility criterion (e.g. required: PP, present PP) then assign the full
-                # bending strength
-                qu_bend = self.section.mu_max / (max(alpha_m) * self.system.l_tot ** 2)
-            else:
-                # if the cross-section is not fulfilling the ductility criterion (e.g. required: EP, present PP) then
-                # assign a value, which drops from the full bending strength fast towards 0 (for concrete sections)
-                # or a value of 0 (for all other sections)
-                if self.section.section_type[0:2] == "rc":
-                    # for reinforced concrete cross-sections: smooth change to 0 load bearing capacity when roh<roh_min
-                    # or roh>roh_zul (enables more efficient optimization)
-                    epsilon = 1.0e-3
-                    if qs_class_vorh[1] == 1:
-                        shift = 0.35
-                    else:
-                        shift = 0.5
-                    if rippe:
-                        mr, x, d = self.section.mr_pb_p, self.section.x_PB_p, self.section.d_PB
-                    else:
-                        mr, x, d = self.section.mr_p, self.section.x_p, self.section.d
-                    x_d = x / d
-                    factor = min(0.5 * (1 + 2 / np.pi * np.arctan((self.section.mu_max - mr) / epsilon)),    #README: Wieso wird hier mit diesem factor gearbeitet? und nicht ienfahc mit qu_bend = 0 wie beim Mehrfehldträger?
-                                 1 - 0.5 * (1 + 2 / np.pi * np.arctan((x_d - shift) / epsilon)))
-                    qu_bend = factor * self.section.mu_max / (max(alpha_m) * self.system.l_tot ** 2)
-                else:
-                    # for all other cross-sections bending strength = 0
-                    qu_bend = 0
-            qu_shear = vu_p / (max(alpha_v) * self.system.l_tot)
-        else:
-            if qs_class_vorh[1] <= qs_class_erf[1]:
-                qu_bend = self.section.mu_min / (min(alpha_m) * self.system.l_tot ** 2)
-            else:
-                # if the cross-section is not fulfilling the ductility criterion (e.g. required: EP, present PP) then
-                # assign a value, which drops from the full bending strength fast towards 0 (for concrete sections)
-                # or a value of 0 (for all other sections)
-                if self.section.section_type[0:2] == "rc":
-                    # for reinforced concrete cross-sections: smooth change to 0 load bearing capacity when roh<roh_min
-                    # or roh>roh_zul (enables more efficient optimization)
-                    epsilon = 1.0e-3
-                    if qs_class_vorh[0] == 1:
-                        shift = 0.35
-                    else:
-                        shift = 0.5
-                    if rippe:
-                        mr, x, d = self.section.mr_pb_n, self.section.x_PB_n, self.section.ds_PB
-                    else:
-                        mr, x, d = self.section.mr_n, self.section.x_n, self.section.ds
-                    x_d = x / d
-                    factor = min(0.5 * (1 + 2 / np.pi * np.arctan((self.section.mu_min - mr) / epsilon)),
-                                 1 - 0.5 * (1 + 2 / np.pi * np.arctan((x_d - shift) / epsilon)))
-                    qu_bend = factor * self.section.mu_min / (min(alpha_m) * self.system.l_tot ** 2)
-                else:
-                    # for all other cross-sections bending strength = 0
-                    qu_bend = 0
-            qu_shear = vu_n / (min(alpha_v) * self.system.l_tot)
-        return min(qu_bend, qu_shear)
 
-        # CHECK_26.11.2026 -- Vorschlag A (nicht aktiv): Feld UND Stuetze nachweisen, Minimum aus Feld, Stuetze, Querkraft
-        # Problem: Oben wird nur das betragsmaessig groessere Moment nachgewiesen. Bei BeamContinuousSupEl
-        #   (alpha_m = [-1/12, 1/24]) wird so nur die Stuetze geprueft, das Feld (ql^2/24) nie. Beispiel C25/30,
-        #   h = 0.20 m, L = 7.5 m, Lage 1 D8/150, Lage 4 D16/150: mEd+ = 28.1 > mRd+ = 25.0 kNm/m, qu Code = 19.2 kN/m
-        #   (genuegend), qu Feld = 10.7 kN/m < qd = 12.0 kN/m.
-        # Weitere Punkte im bestehenden Stuetzen-Zweig (else), im Vorschlag mitkorrigiert:
-        #   - Ductility-Pruefung mit qs_class_vorh[1] / qs_class_erf[1] (Feld) statt [0] (Stuetze).
-        #   - factor: (mu_min - mr) hat bei negativen Momenten das falsche Vorzeichen. Fuer |mu_min| < |mr| (sproedes
-        #     Versagen) ergibt sich factor ~ 1 statt ~ 0, fuer |mu_min| > |mr| factor ~ 0 statt ~ 1. Richtig: |mu| - |mr|.
-        #     Praktisch wenig Wirkung, da Lage 4 heute immer >= Mindestbewehrung ist und qs_cl_erf = 3.
-        #   - Querkraft mit min(alpha_v); fuer BeamContinuousSupEl ohne Wirkung (0.5 / 0.5), fuer BeamTwoSpan falsch.
-        # Glaettungsfaktor je Vorzeichen unveraendert (arctan-Uebergang bei Mr und bei x/d = 0.35 bzw. 0.5).
-        # Vorschlag (ersetzt den gesamten Block ab "if min(alpha_m) >= 0 ..."):
-        #
-        # def qu_biegung(i):
-        #     # i = 1: Feld (positives Moment, alpha_m[1]); i = 0: Stuetze (negatives Moment, alpha_m[0])
-        #     alpha = alpha_m[i]
-        #     if alpha == 0:
-        #         return np.inf  # kein Moment dieses Vorzeichens -> kein Nachweis
-        #     mu = self.section.mu_max if i == 1 else self.section.mu_min
-        #     if qs_class_vorh[i] <= qs_class_erf[i]:
-        #         return mu / (alpha * self.system.l_tot ** 2)
-        #     if self.section.section_type[0:2] != "rc":
-        #         return 0
-        #     if rippe:
-        #         mr, x, d = ((self.section.mr_pb_p, self.section.x_PB_p, self.section.d_PB) if i == 1 else
-        #                     (self.section.mr_pb_n, self.section.x_PB_n, self.section.ds_PB))
-        #     else:
-        #         mr, x, d = ((self.section.mr_p, self.section.x_p, self.section.d) if i == 1 else
-        #                     (self.section.mr_n, self.section.x_n, self.section.ds))
-        #     epsilon = 1.0e-3
-        #     shift = 0.35 if qs_class_vorh[i] == 1 else 0.5
-        #     factor = min(0.5 * (1 + 2 / np.pi * np.arctan((abs(mu) - abs(mr)) / epsilon)),
-        #                  1 - 0.5 * (1 + 2 / np.pi * np.arctan((x / d - shift) / epsilon)))
-        #     return factor * mu / (alpha * self.system.l_tot ** 2)
-        #
-        # qu_feld = qu_biegung(1)
-        # qu_stuetze = qu_biegung(0)
-        # # Querkraft am Auflager mit dem groessten Faktor; bei Einspannung/Durchlauf (Stuetzmoment vorhanden)
-        # # ist oben Zug -> Widerstand mit ds (vu_n), sonst mit d (vu_p)
-        # vu_auflager = vu_n if min(alpha_m) < 0 else vu_p
-        # qu_shear = vu_auflager / (max(alpha_v) * self.system.l_tot)
-        # return min(qu_feld, qu_stuetze, qu_shear)
+        def qu_biegung(i):
+            # i = 1: Feld (positives Moment, alpha_m[1]); i = 0: Stuetze (negatives Moment, alpha_m[0])
+            alpha = alpha_m[i]
+            if alpha == 0:
+                return np.inf  # kein Moment dieses Vorzeichens -> kein Nachweis (für Einfeldträger)
+            mu = self.section.mu_max if i == 1 else self.section.mu_min
+            if qs_class_vorh[i] <= qs_class_erf[i]:
+                return mu / (alpha * self.system.l_tot ** 2)
+            if self.section.section_type[0:2] != "rc":
+                return 0
+            # for reinforced concrete cross-sections: smooth change to 0 load bearing capacity when roh<roh_min
+            # or roh>roh_zul (enables more efficient optimization)
+            if rippe:
+                mr, x, d = ((self.section.mr_pb_p, self.section.x_PB_p, self.section.d_PB) if i == 1 else
+                            (self.section.mr_pb_n, self.section.x_PB_n, self.section.ds_PB))
+            else:
+                mr, x, d = ((self.section.mr_p, self.section.x_p, self.section.d) if i == 1 else
+                            (self.section.mr_n, self.section.x_n, self.section.ds))
+            epsilon = 1.0e-3
+            shift = 0.35 if qs_class_vorh[i] == 1 else 0.5
+            factor = min(0.5 * (1 + 2 / np.pi * np.arctan((abs(mu) - abs(mr)) / epsilon)),
+                         1 - 0.5 * (1 + 2 / np.pi * np.arctan((x / d - shift) / epsilon)))
+            return factor * mu / (alpha * self.system.l_tot ** 2)
+
+        qu_feld = qu_biegung(1) #Tragwiderstand für Biegemoment in Feld
+        qu_stuetze = qu_biegung(0) #Tragwiderstand für Biegemoment über Stütze
+
+        # Querkraft am Auflager mit dem groessten Faktor; bei Einspannung/Durchlauf (Stuetzmoment vorhanden)
+        # ist oben Zug -> Widerstand mit ds (vu_n), sonst mit d (vu_p)
+        vu_auflager = vu_n if min(alpha_m) < 0 else vu_p
+        qu_shear = vu_auflager / (max(alpha_v) * self.system.l_tot)
+        return min(qu_feld, qu_stuetze, qu_shear) #massgebender Tragwiderstand ist das Minimum aus Biegewiderstand im Feld, Biegewiderstand über Stütze und Querkraftwiderstand
 
     def calc_qk_zul_gzt(self, gamma_g=1.35, gamma_q=1.5):
         self.qk_zul_gzt = (self.qu - gamma_g * self.gk) / gamma_q
@@ -1947,6 +1847,8 @@ class Member2D:
         :section:
         :system:
         """
+        #Platte mit gleichen Spannweiten lx = ly -> Bemessung für x-Richtung, Bewehrung für y-Richtung gleich
+
         self.section = section
         self.system = system
         self.floorstruc = floorstruc
@@ -1973,7 +1875,6 @@ class Member2D:
         self.mkd_n = self.system.alpha_m_x[1] * (self.gk + self.qk) * self.li_max ** 2
         self.mkd_p_y = self.system.alpha_m_y[0] * (self.gk + self.qk) * self.li_min ** 2
         self.mkd_n_y = self.system.alpha_m_y[1] * (self.gk + self.qk) * self.li_min ** 2
-        #TODO: Everything for lx and ly!
 
         self.mEd_n = max(abs(self.system.alpha_m_x[1]), abs(self.system.alpha_m_y[1])) * self.q_gzt * self.system.l_tot ** 2
         self.mEd_p = max(abs(self.system.alpha_m_x[0]), abs(self.system.alpha_m_y[0])) * self.q_gzt * self.system.l_tot ** 2
@@ -1991,94 +1892,132 @@ class Member2D:
             self.fire[3] = 1
         self.fire_resistance = []
 
-        # calculation of deflections cracked for concrete sections self.section.section_type[0:2] = rc))
+        # Block Durchbiegung identisch mit Member1D (einzige Abweichung: alpha_m_x statt alpha_m)
+        # calculation of deflections uncracked (plus cracked for concrete sections self.section.section_type[0:2] = rc))
         section_material = self.section.section_type[0:2]
         self.unit_def = self.system.alpha_w * self.system.l_tot ** 4 / self.section.ei1  # deflection for q = 1, phi = 0
 
-        #Faktor für Durchbiegung gerissen für phi = 0 (exkl. Kriechen) und phi = 2 (inkl. Kriechen). gemäss SIA262, (104)
-        self.f_w_ger_2 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi,
-                                                     self.section.h, self.section.d)
-        self.f_w_ger_0 = RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, 0,
-                                                     self.section.h, self.section.d)
+        # ------------------------------Durchbiegung für Betonquerschnitte nach SIA262:2025----------------------------------------
 
-        if self.requirements.install == "ductile":
 
-            self.w_install = self.unit_def * (self.q_freq + self.q_per * (self.section.phi - 1))
+        # SIA 262:2025, Ziff. 4.4.3.2 "Begrenzung der Durchbiegungen", Text zu Gl. (103) und (104):
+        #   "Ein unterer Grenzwert ergibt sich für die Annahme des ungerissenen Zustands und ein oberer Grenzwert
+        #    für die Annahme des vollständig gerissenen Zustands des Tragwerks."
+        #   (103) ungerissen, Md < Mr:      w = wc * (1 + phi)                                  -> w_install, w_use, w_app
+        #   (104) weitgehend gerissen:      w = (1-20*rho')/(10*rho^0.7) * (0.75+0.1*phi) * (h/d)^3 * wc
+        #                                                                                   -> w_install_ger, w_use_ger, w_app_ger
+        #   "Die tatsächlich zu erwartenden Durchbiegungen liegen deshalb im Allgemeinen zwischen den durch die
+        #    Gleichungen (103) und (104) definierten Werten."
+        # Bei hohen Bewehrungsgehalten (phi = 2: ab rho ~ 1.0-1.5 %, je nach h/d) wird (104) kleiner als (103).
+        # Die gerissene Durchbiegung wird deshalb nach unten auf den ungerissenen Wert (103) begrenzt: w_ger = max((103), (104)) -------------------
 
-            '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-            self.w_install_ger = self.unit_def * self.q_freq * max(3.4,self.f_w_ger_2)  # SIA262:2025, Formel (104)'''
-            # Detaillierte Berechnung Durchbiegung
-            if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(102)
-                self.w_install_ger = self.unit_def * (
-                        self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi, self.section.h, self.section.d)
-                        + (self.q_freq - self.q_per) * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs,0, self.section.h,self.section.d)
-                        - self.q_per
-                        )
 
-        elif self.requirements.install == "brittle":
-            self.w_install = self.unit_def * (self.q_rare + self.q_per * (self.section.phi - 1))
-            if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(102)
-                    ''''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-                     self.w_install_ger = unit_def * self.q_rare * max(3.4,self.f_w_ger_2)  # SIA262:2025, Formel (104)'''
+        # SIA 262:2025, 4.4.3.2.5, Formel (104), Durchbiegung im weitgehend gerissenen Zustand:
+        #     w = (1 - 20*rho') / (10*rho^0.7) * (0.75 + 0.1*phi) * (h/d)^3 * wc
+        #   roh_ger  = rho  = geometrischer Gehalt der ZUGbewehrung    = As  / (b*d)
+        #   rohs_ger = rho' = geometrischer Gehalt der DRUCKbewehrung  = As' / (b*d)
+        #   Beide beziehen sich auf die statische Hoehe d und die mitwirkende Breite b (4.1.3.3.2).
+        #   Wirkung: groesseres rho  -> kleinere Durchbiegung (steiferer gerissener Querschnitt),
+        #            groesseres rho' -> kleinere Durchbiegung (Faktor 1 - 20*rho').
+        # Massgebender Querschnitt = Feldmitte (Wortlaut SIA). Bewusst konservativ: kein Mittelwert rho_m aus Feld-
+        # und Stuetzenbewehrung (Favre/Charif 1992, Gl. 24), d.h. die meist staerkere Stuetzenbewehrung zaehlt nicht.
+        #
+        # rc_rec (Feldmitte: Zug unten, Druck oben):
+        #   roh_ger  = as_p / d    Feld unten (Lage 1)
+        #   rohs_ger = Feld oben / d
+        #     - BeamSimpleSup (kein Stuetzmoment): as_n = obere Lage 4 (max(8 mm, Mindestbewehrung))
+        #     - BeamContinuousSupEl (Stuetzmoment): as_min, weil die Stuetzenbewehrung as_n nur ueber den
+        #       Stuetzbereichen liegt; im Feld oben liegt nur die Mindestbewehrung (gleiche Annahme wie a_s_stat).
+        # rc_rib: d_ger = d_PB beim Plattenbalken, sonst unveraendert self.section.d (eigene Definition in RibbedConcrete, bezogen auf d_PB).
+        #         Quelle: SIA 262:2025, Ziff. 4.4.3.2.5 zu Formel (104): "Die geometrischen Bewehrungsgehalte roh und
+        #                 roh' beziehen sich auf die statische Hoehe d des Bauteils sowie die mitwirkenden
+        #                 Plattenbreiten gemaess 4.1.3.3.2."
+        # d_ger = statische Hoehe d in (h/d)^3 von (104): rc_rib Steg (d_PB), sonst section.d. Holz: None.
 
-                    # Detaillierte Berechnung Durchbiegung
-                    self.w_install_ger = unit_def * (
-                        self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs, self.section.phi, self.section.h, self.section.d)
-                        + (self.q_rare - self.q_per) * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs,0, self.section.h, self.section.d)
-                        - self.q_per
-                        )
 
-        self.w_use = self.unit_def * (self.q_freq - self.gk)
-        if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(102)
-                '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-                self.w_use_ger = self.unit_def * self.q_freq * max(3.4,self.f_w_ger_2) # SIA262:2025, Formel (104)'''
-                #Detaillierte Berechnung Durchbiegung
-                self.w_use_ger = self.unit_def * (
-                            (self.q_freq - self.q_per) * RectangularConcrete.f_w_ger(self.section.roh,
-                                                                                     self.section.rohs, 0,
-                                                                                     self.section.h, self.section.d)
-                    )
+        roh_ger, rohs_ger, d_ger = None, None, None         # Holz (wd_*): kein (104) -> None (wird nicht verwendet; Holzquerschnitte haben kein roh/rohs).
+        if section_material == "rc":
+            roh_ger, rohs_ger = self.section.roh, self.section.rohs
+            if self.section.section_type == "rc_rib":
+                d_ger = self.section.d_PB
+            else:
+                d_ger = self.section.d
+        if self.section.section_type == "rc_rec":
+            roh_ger = self.section.as_p / self.section.d #Für die Durchbiegung ist gemäss SIA262, (104) jeweils der Bewehrungsgehalt im Feld massgebend
+            # Member2D: Slab hat alpha_m_x = (Feld, Stuetze) statt alpha_m
+            if min(self.system.alpha_m_x) < 0: #Für Durchlaufträger / Ränder mit Stützmoment gilt:
+                rohs_ger = self.section.as_min / self.section.d #Bewehrung im Feld oben entspricht der Mindestbewehrung, as_n ist für den Durchlafutrgäer die obere Bewehrung über der Stütze
+            else: #Für Einfeldträger
+                rohs_ger = self.section.as_n / self.section.d #Bewehrung im Feld oben entspricht der oberen Bewehrung as_n
+        self.roh_ger, self.rohs_ger = roh_ger, rohs_ger  # fuer Kontrolle / Ausgabe
+        # ------------------------------------------------------------------------------------------------------------------------------
 
-        self.w_app = self.unit_def * (self.q_per * (1 + self.section.phi))
-        if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(102)
-                    '''# Vereinfachte Berechnung für gerissene Durchbiegung mit SIA262:2025, Formel (104)
-                    self.w_app_ger = self.unit_def * self.q_per * max(3.4,self.f_w_ger_2)  # SIA262:2025, Formel (104)'''
-                    #Detaillierte Berechnung Durchbiegung
-                    self.w_app_ger = self.unit_def * (
-                            self.q_per * RectangularConcrete.f_w_ger(self.section.roh, self.section.rohs,
-                                                                     self.section.phi,
-                                                                     self.section.h, self.section.d)
-                    )
+        #--------------------Grenzzustand "Funktionstüchtigkeit, Einbauten mit duktilem Verhalten"-----------------------------------
+        if self.requirements.install == "ductile": #Lastfall häufig und w < L/350 (1)
+            #aus SIA260, Tab. 3: (1) Durchbiegung infolge der Einwirkungen und Langzeitwirkungen nach dem Einbau aller sekundären Bauteile und der technischen Ausrüstung.
+            self.w_install = self.unit_def * ((self.q_freq - self.gk) + self.q_per * self.section.phi)
+
+            # Detaillierte Berechnung Durchbiegung Beton
+            if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+                self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger) #Faktor für gerissene Durchbiegung nach SIA262 (104) für phi = 2 (Langzeit)
+                self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger) #Faktor für gerissene Durchbiegung nach SIA262 (104) für phi = 0 (Kurzzeit)
+
+                self.w_install_ger_104 = self.unit_def * (
+                        self.q_per * self.f_w_ger_2
+                        + (self.q_freq - self.gk) * self.f_w_ger_0
+                        - self.q_per * self.f_w_ger_0)
+                #SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+                self.w_install_ger = max(self.w_install_ger_104, self.w_install)
+
+
+
+        # --------------------Grenzzustand "Funktionstüchtigkeit, Einbauten mit sprödem Verhalten"------------------------------------
+        elif self.requirements.install == "brittle": #Lastfall selten und w < L/500
+            # aus SIA260, Tab. 3: (1) Durchbiegung infolge der Einwirkungen und Langzeitwirkungen nach dem Einbau aller sekundären Bauteile und der technischen Ausrüstung.
+            self.w_install = self.unit_def * ((self.q_rare - self.gk) + self.q_per * self.section.phi)
+
+            # Detaillierte Berechnung Durchbiegung Beton
+            if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+                self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
+                self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger)
+                self.w_install_ger_104 = self.unit_def * (
+                        self.q_per * self.f_w_ger_2
+                        + (self.q_rare - self.gk) * self.f_w_ger_0
+                        - self.q_per * self.f_w_ger_0)
+                #SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+                self.w_install_ger = max(self.w_install_ger_104, self.w_install)
+
+        #--------------------Grenzzustand "Nutzung und Betrieb" / "Komfort"------------------------------------
+        self.w_use = self.unit_def * (self.q_freq - self.gk) #Lastfall häufig, w < L/350
+        # aus SIA260, Tab. 3: (3) Durchbiegung infolge der veränderlichen Einwirkungen.
+
+        if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+            self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
+            self.f_w_ger_0 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, 0, self.section.h, d_ger)
+
+            #Detaillierte Berechnung Durchbiegung Beton
+            self.w_use_ger_104 = self.unit_def * ((self.q_freq - self.gk) * self.f_w_ger_0)
+            # SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+            self.w_use_ger = max(self.w_use_ger_104, self.w_use)
+
+        # --------------------Grenzzustand "Aussehen" --------------------------------------------------------
+        self.w_app = self.unit_def * self.q_per * (1 + self.section.phi)
+
+        if section_material == "rc":  # Alternative Durchbiegungsberechnung für Betonquerschnitte gem. SIA262,(104)
+            self.f_w_ger_2 = RectangularConcrete.f_w_ger(roh_ger, rohs_ger, self.section.phi, self.section.h, d_ger)
+
+            # Detaillierte Berechnung Durchbiegung Beton
+            self.w_app_ger_104 = self.unit_def * (self.q_per * self.f_w_ger_2)
+            # SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
+            self.w_app_ger = max(self.w_app_ger_104, self.w_app)
 
         self.co2 = system.l_tot * (self.floorstruc.co2_Floor + self.section.co2)
         self.co2_a = system.l_tot * (self.floorstruc.co2_a_Floor + self.section.co2 / 60)
 
         # calculation first frequency (uncracked cross-section, method for cracked cross-section is not implemented jet)
-        """
-        self.f1 = self.calc_f1()
-        # calculation of further vibration criteria for wooden cross-sections
-        section_material = self.section.section_type[0:2]
-        if section_material == "wd" or section_material == "rc":  # check for material type
-            self.ei_b = max(self.section.ei_b,
-                            self.floorstruc.ei)  # Berücksichtigung n.t. Bodenaufbau gemäss Beispielsammlung HBT)
-            self.bm_rech = self.system.li_max / 1.1 * (self.ei_b / self.section.ei1) ** 0.25  # HBT Seite 46
-            self.a_ed = self.calc_vib1()
-            self.wf_ed, self.ve_ed = self.calc_vib2()
-            if self.section.xi < 0.015:
-                self.r1 = 1.0  # HBT S. 48
-            elif self.section.xi < 0.025:
-                self.r1 = 1.15  # HBT S. 48
-            else:
-                self.r1 = 1.25  # HBT S. 48
-            self.ve_cd = self.requirements.alpha_ve_cd * 100 ** (self.f1 * self.section.xi - 1)
-        """
-
-        self.a_ed = 0
-        self.wf_ed = 0
-        self.ve_cd = 0
-        self.ve_ed = 0
-        self.r1 = 1.15
-        self.f1 = 100
+        #Eigenfrequenz f1 und Schwingungsnachweis nach HBT nur für Holzquerschnitte (analog Member1D).
+        # Member2D wird nur für Betonplatten (FlatSlab2D) verwendet -> kein Schwingungsnachweis, f1 = None.
+        self.f1 = None
 
     def calc_qu(self):
         """
@@ -2144,53 +2083,7 @@ class Member2D:
 
     def calc_qk_zul_gzt(self, gamma_g=1.35, gamma_q=1.5):
         self.qk_zul_gzt = (self.qu - gamma_g * self.gk) / gamma_q
-    '''
-    def calc_f1(self):
-        # calculates first frequency of system according to HBT, Seite 46
-        kf2 = self.system.kf2
-        l_rech = self.system.li_max
-        section_material = self.section.section_type[0:2]
-        if section_material == "rc":  # take cracked stiffness for calculation of concrete sections if section is cracked
-            if self.mkd_p < self.section.mr_p and self.mkd_n > self.section.mr_n:
-                eil = self.section.ei1
-            else:
-                eil = self.section.ei2
-        else:
-            eil = self.section.ei1
-        m = self.m
- #       print("m =", m)
-        f1 = kf2 * np.pi / (2 * l_rech ** 2) * (eil / m) ** 0.5  # HBT, Seite 46    #FEHLER WARNUNG IN COMPARISON ULS SLS
-        return f1
 
-    def calc_vib1(self, f0=700):
-        # calculates a_Ed according to HBT, Seite 47
-        f1 = self.f1
-        m_gen = self.m * self.system.li_max / 2 * self.bm_rech
-        xi = self.section.xi
-        if f1 <= 5.1:
-            alpha = 0.2
-            ff = f1
-        elif f1 <= 6.9:
-            alpha = 0.06
-            ff = f1
-        else:
-            alpha = 0.06
-            ff = 6.9
-        a_ed = 0.4 * f0 * alpha / m_gen * 1 / (
-                    ((f1 / ff) ** 2 - 1) ** 2 + (2 * xi * f1 / ff) ** 2) ** 0.5  # HBT, Seite 47
-        return a_ed
-
-    def calc_vib2(self, f=1000):
-        # calculates W_F,ED according to to HBT, Seite 48
-        wf_ed = self.system.alpha_w_f_cd * f * self.system.li_max ** 3 / (self.bm_rech * self.section.ei1)
-        section_material = self.section.section_type[0:2]
-        if section_material == "rc":  # take cracked stiffness for calculation of concrete sections
-            eil = self.section.ei2
-        else:
-            eil = self.section.ei1
-        ve_ed = 364 / (self.bm_rech * (self.m ** 3 * eil * 1e6) ** 0.25)        #FEHLER WARNUNG IN COMPARISON ULS SLS
-        return wf_ed, ve_ed
-    '''
     def get_fire_resistance(self):
         # evaluate fire resistance
         if self.section.section_type == "rc_rec":

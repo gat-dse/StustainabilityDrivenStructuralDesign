@@ -79,26 +79,15 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.2, alg="T
     h0 = l0 / 25
 
     # =========================================================================
-    # FALL 1: DURCHLAUFTRÄGER (Zweistufige sequentielle Optimierung).
-    #Für Durchlaufträger gelten folgende Biegemomente: self.alpha_m = [-1/12, 1/24]  # Faktor zur Berechung des Momentes unter verteilter Last [Stütze, Feld]
-    # Zuerst wird QS im Feld optimiert (h, di_xu). bh und bdi_xi -> bounds
-    # Dann wird mit fixem h die Bewehrung über der Stütze optimiert (di_xo)
-    # Stababstände s_xu, s_xo sind fix (aus dem Ausgangsquerschnitt)
+    # FALL 1: DURCHLAUFTRÄGER / TRÄGER MIT STÜTZMOMENT
+    # gemeinsame Optimierung von h, di_xu (Feld unten) und di_xo (Stütze oben)
+    # Stababstände s_xu, s_xo und die y-Lagen bleiben fix.
     # =========================================================================
-    if min(m.system.alpha_m) < 0 and abs(min(m.system.alpha_m)) > max(m.system.alpha_m):
-
-        # Optimierung mit TPE-Algorithmus
-        # --- STUFE 1: Erst Geometrie (h) und Feldbewehrung (di_xu) im Feld optimieren ---
-        optimise_stufe1 = "feld"
-
-        # Statisch solider Schätzwert für die Stütze, gekoppelt an die Spannweite
-        di_xo_schätzwert = max(0.012, min(0.032, 0.008 + (l0 - 4.0) * 0.002))
-        di_xu0 = m.section.bw[0][0]
-
+    if min(m.system.alpha_m) < 0:
+        optimise = "feld_stuetze"
         bh = (max(0.08, m.section.hmin_c, h_min_schall(m.floorstruc)), 0.8)
-
-        bdi_xu = (max(0.008, m.section.di_xu_min), 0.04)
-        bounds_stufe1 = [bh, bdi_xu]
+        di_xu_kandidaten = [d for d in BEWEHRUNG_D if max(0.008, m.section.di_xu_min) <= d <= 0.04]
+        di_xo_kandidaten = [d for d in BEWEHRUNG_D if max(0.008, m.section.di_xo_min) <= d <= 0.04]
 
         # Fixe Werte aus dem Querschnitt auslesen
         b = m.section.b
@@ -109,132 +98,68 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.2, alg="T
         phi, c_nom, xi, jnt_srch = m.section.phi, m.section.c_nom, m.section.xi, m.section.joint_surcharge
         co, st = m.section.concrete_type, m.section.rebar_type
 
-        add_arg_stufe1 = [
-            m.system, co, st, b,
-            s_xu, di_xo_schätzwert, s_xo,
-            di_yu, s_yu, di_yo, s_yo,
-            m.floorstruc, m.requirements,
-            to_opt, criterion,
-            m.g2k, m.qk_area,
-            optimise_stufe1
-        ]
+        add_arg = [m.system, co, st, b, s_xu, s_xo, di_yu, s_yu, di_yo, s_yo,
+                   m.floorstruc, m.requirements, to_opt, criterion, m.g2k, m.qk_area, optimise]
 
-        # Zulässige Durchmesser filtern
-        BEWEHRUNG_D = [
-            0.008, 0.010, 0.012, 0.014,
-            0.016, 0.018, 0.020, 0.022,
-            0.026, 0.030, 0.034, 0.040
-        ]
-
-        di_xu_kandidaten = [
-            d for d in BEWEHRUNG_D
-            if bounds_stufe1[1][0] <= d <= bounds_stufe1[1][1]
-        ]
-
-        def objective_stufe1(trial):
-
-            h = trial.suggest_float(
-                "h",
-                bounds_stufe1[0][0],
-                bounds_stufe1[0][1],
-                step=0.01
-            )  # chooses float
-
-            di_xu = trial.suggest_categorical(
-                "di_xu",
-                di_xu_kandidaten
-            )  # chooses candidates from specified list
-
+        def objective(trial):
+            h = trial.suggest_float("h", bh[0], bh[1], step=0.01)
+            di_xu = trial.suggest_categorical("di_xu", di_xu_kandidaten)
+            di_xo = trial.suggest_categorical("di_xo", di_xo_kandidaten)
             try:
-                return rc_rqs([h, di_xu], add_arg_stufe1, alg)
+                return rc_rqs([h, di_xu, di_xo], add_arg, alg)
             except Exception:
                 return 1e20
 
-        study1 = optuna.create_study(
-            direction="minimize",
-            sampler=optuna.samplers.TPESampler(
-                seed=42,
-                multivariate=True
-            )
-        )
-
-        # Startpunkt wie beim Basinhopping
-        study1.enqueue_trial({
+        # multivariate=True: TPE modelliert die Abhängigkeit h <-> di_xu <-> di_xo gemeinsam
+        study = optuna.create_study(direction="minimize",
+                                    sampler=optuna.samplers.TPESampler(seed=42, multivariate=True))
+        # Statisch solider Schätzwert für die Stütze, gekoppelt an die Spannweite (nur als Startpunkt)
+        di_xo_schaetzwert = max(0.012, min(0.032, 0.008 + (l0 - 4.0) * 0.002))
+        study.enqueue_trial({
             # start value within the bounds (enqueued values are not limited by optuna, e.g. h_min_schall)
-            "h": h_start(h0, bounds_stufe1[0]),
-            "di_xu": min(di_xu_kandidaten, key=lambda d: abs(d - di_xu0)),
+            "h": h_start(h0, bh),
+            "di_xu": min(di_xu_kandidaten, key=lambda d: abs(d - m.section.bw[0][0])),
+            "di_xo": min(di_xo_kandidaten, key=lambda d: abs(d - di_xo_schaetzwert)),
         })
+        # 3 statt 2 Variablen -> 5 * max_iter Trials. Test 03.12.2026 (C25/30, BeamContinuousSupEl, ENV/GWP), Vergleich
+        # mit vollständiger Suche über alle h/di_xu/di_xo: L = 10 m braucht ca. 200, L = 12 m ca. 500 Trials bis zum
+        # exakten Optimum. Ein Trial dauert ca. 3 ms -> 500 Trials ca. 2 s.
+        study.optimize(objective, n_trials=5 * max_iter)
 
-        study1.optimize(
-            objective_stufe1,
-            n_trials=max_iter
-        )
+        h = study.best_params["h"]
+        di_xu = study.best_params["di_xu"]
+        di_xo = study.best_params["di_xo"]
 
-        h_opt = study1.best_params["h"]
-        di_xu_opt = study1.best_params["di_xu"]
-
-        # --- STUFE 2: Höhe h_opt und di_xu_opt fixieren -> Stützenbewehrung (di_xo) ermitteln ---
-        optimise_stufe2 = "stuetze_fix_h"
-
-        bounds_stufe2 = [
-            (max(0.008, m.section.di_xo_min), 0.04)
-        ]
-
-        add_arg_stufe2 = [
-            m.system, co, st, b,
-            s_xu, s_xo,
-            di_yu, s_yu,
-            di_yo, s_yo,
-            m.floorstruc,
-            m.requirements,
-            to_opt, criterion,
-            m.g2k, m.qk_area,
-            h_opt, di_xu_opt,
-            optimise_stufe2
-        ]
-
-        di_xo_kandidaten = [
-            d for d in BEWEHRUNG_D
-            if bounds_stufe2[0][0] <= d <= bounds_stufe2[0][1]
-        ]
-
-        def objective_stufe2(trial):
-
-            di_xo = trial.suggest_categorical(
-                "di_xo",
-                di_xo_kandidaten
-            )
-
-            try:
-                return rc_rqs([di_xo], add_arg_stufe2, alg)
-            except Exception:
-                return 1e20
-
-        study2 = optuna.create_study(
-            direction="minimize",
-            sampler=optuna.samplers.TPESampler(
-                seed=42,
-                multivariate=True
-            )
-        )
-
-        # Startwerte
-        study2.enqueue_trial({
-            "di_xo": min(
-                di_xo_kandidaten,
-                key=lambda d: abs(d - di_xo_schätzwert)
-            ),
-        })
-
-        study2.optimize(
-            objective_stufe2,
-            n_trials=max_iter
-        )
-
-        # Resultate zusammenführen (s_xu, s_xo bleiben fix)
-        h = h_opt
-        di_xu = di_xu_opt
-        di_xo = study2.best_params["di_xo"]
+        #lokale Nachsuche nach TPE: Nachbarn h +-5 cm (1-cm-Schritte), di_xu und di_xo je
+        # +-2 Durchmesser (274 Nachbarn), wiederholen bis keine Verbesserung. TPE allein lag im Test bei L = 12 m mit
+        # max_iter = 50 noch 4-7 % über dem exakten Optimum. Gleiche Nachbarschaft wie Fall 2: mit nur +-1 cm / +-1
+        # Durchmesser kann die Suche in einem lokalen Optimum hängen bleiben, wenn ein kleineres h gleichzeitig einen
+        # deutlich grösseren Durchmesser braucht.
+        best = (study.best_value, h, di_xu, di_xo)
+        verbessert = True
+        while verbessert:
+            verbessert = False
+            _, h_b, xu_b, xo_b = best
+            iu, io = di_xu_kandidaten.index(xu_b), di_xo_kandidaten.index(xo_b)
+            for k in range(-5, 6):
+                h_n = round(h_b + 0.01 * k, 2)
+                if not bh[0] - 1e-9 <= h_n <= bh[1] + 1e-9:
+                    continue
+                for du in (-2, -1, 0, 1, 2):
+                    for do in (-2, -1, 0, 1, 2):
+                        if (k, du, do) == (0, 0, 0):
+                            continue
+                        if not (0 <= iu + du < len(di_xu_kandidaten) and 0 <= io + do < len(di_xo_kandidaten)):
+                            continue
+                        var_n = [h_n, di_xu_kandidaten[iu + du], di_xo_kandidaten[io + do]]
+                        try:
+                            wert = rc_rqs(var_n, add_arg, alg)
+                        except Exception:
+                            continue
+                        if wert < best[0] - 1e-9:
+                            best = (wert, *var_n)
+                            verbessert = True
+        _, h, di_xu, di_xo = best
 
     # =========================================================================
     # FALL 2: SIMPLE BEAM / EINFELDTRÄGER
@@ -269,12 +194,6 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.2, alg="T
             to_opt, criterion,
             m.g2k, m.qk_area,
             optimise
-        ]
-
-        BEWEHRUNG_D = [
-            0.008, 0.010, 0.012, 0.014,
-            0.016, 0.018, 0.020, 0.022,
-            0.026, 0.030, 0.034, 0.040
         ]
 
         di_xu_kandidaten = [
@@ -320,6 +239,34 @@ def opt_rc_rec(m, to_opt="GWP", criterion="ULS", max_iter=100, h_min=0.2, alg="T
         h = study.best_params["h"]
         di_xu = study.best_params["di_xu"]
 
+        # lokale Nachsuche nach TPE: Nachbarn h +-5 cm (1-cm-Schritte) und di_xu +-2 Durchmesser
+        # (54 Nachbarn), wiederholen bis keine Verbesserung. TPE allein lag im Test (C25/30, L = 10/12 m,
+        # max_iter = 100) noch 3-5 % über dem exakten Optimum. Mit nur +-1 cm / +-1 Durchmesser blieb die Suche bei
+        # L = 12 m in einem lokalen Optimum hängen (h 0.53/D26 statt h 0.49/D30: kleineres h braucht gleichzeitig
+        # einen grösseren Durchmesser).
+        best = (study.best_value, h, di_xu)
+        verbessert = True
+        while verbessert:
+            verbessert = False
+            _, h_b, xu_b = best
+            iu = di_xu_kandidaten.index(xu_b)
+            for k in range(-5, 6):
+                h_n = round(h_b + 0.01 * k, 2)
+                if not bh[0] - 1e-9 <= h_n <= bh[1] + 1e-9:
+                    continue
+                for du in (-2, -1, 0, 1, 2):
+                    if (k, du) == (0, 0) or not 0 <= iu + du < len(di_xu_kandidaten):
+                        continue
+                    var_n = [h_n, di_xu_kandidaten[iu + du]]
+                    try:
+                        wert = rc_rqs(var_n, add_arg, alg)
+                    except Exception:
+                        continue
+                    if wert < best[0] - 1e-9:
+                        best = (wert, *var_n)
+                        verbessert = True
+        _, h, di_xu = best
+
     # Generierung des optimierten End-Querschnitts
     optimized_section = struct_analysis.RectangularConcrete(co, st, b, h, di_xu, s_xu, di_xo, s_xo, di_yu, s_yu, di_yo,
                                                             s_yo, di_bw, s_bw, n_bw, phi, c_nom, xi, jnt_srch)
@@ -355,32 +302,6 @@ def rc_rqs(var, add_arg, alg="basinhoppin"):
         g2k = add_arg[15]
         qk = add_arg[16]
 
-    elif optimise == "stuetze_fix_h":
-
-        # Stufe 2 (Durchlaufträger): nur di_xo variabel; h, di_xu, s_xu, s_xo fix
-        di_xo = var[0]
-
-        system = add_arg[0]
-        concrete = add_arg[1]
-        reinfsteel = add_arg[2]
-        b = add_arg[3]
-
-        s_xu = add_arg[4]
-        s_xo = add_arg[5]
-
-        di_yu, s_yu = add_arg[6:8]
-        di_yo, s_yo = add_arg[8:10]
-
-        floorstruc = add_arg[10]
-        criteria = add_arg[11]
-        to_opt = add_arg[12]
-        criterion = add_arg[13]
-        g2k = add_arg[14]
-        qk = add_arg[15]
-
-        h = add_arg[-3]
-        di_xu = add_arg[-2]
-
     elif optimise == "unten":
 
         # Einfeldträger: h, di_xu variabel; s_xu, di_xo, s_xo fix
@@ -405,7 +326,16 @@ def rc_rqs(var, add_arg, alg="basinhoppin"):
         g2k = add_arg[15]
         qk = add_arg[16]
 
-
+    # Zweig für die gemeinsame Optimierung (Durchlaufträger)
+    elif optimise == "feld_stuetze":
+        # h, di_xu, di_xo variabel; s_xu, s_xo und y-Lagen fix
+        h, di_xu, di_xo = var
+        system, concrete, reinfsteel, b = add_arg[0:4]
+        s_xu, s_xo = add_arg[4:6]
+        di_yu, s_yu = add_arg[6:8]
+        di_yo, s_yo = add_arg[8:10]
+        floorstruc, criteria, to_opt, criterion, g2k, qk = add_arg[10:16]
+    # Die Durchbiegungsabfrage unten (3. Fall, "else") gilt auch für "feld_stuetze".
 
     # Querschnitt erzeugen
     section = struct_analysis.RectangularConcrete(concrete, reinfsteel, b, h, di_xu, s_xu, di_xo, s_xo, di_yu, s_yu,
@@ -437,7 +367,7 @@ def rc_rqs(var, add_arg, alg="basinhoppin"):
             d1, d2, d3 = [member.w_install_ger - member.w_install_adm, member.w_use_ger - member.w_use_adm,
                           member.w_app_ger - member.w_app_adm]
 
-    # 3. Fall: Der Durchlaufträger (wird hier über "feld" und "stuetze_fix_h" abgefangen)
+    # 3. Fall: Der Durchlaufträger ("feld_stuetze")
     else:
         # UNGERISSEN NUR WENN: Feld ungerissen UND Stütze ungerissen
         # Hinweis: Da mr_n negativ definiert ist, prüfen wir mit absoluten Werten.
@@ -457,20 +387,8 @@ def rc_rqs(var, add_arg, alg="basinhoppin"):
 
 
     # define penalty3, if SLS2 (vibrations) are not fulfilled
-    pen_a = 0
-    pen_w = 0
-    pen_v = 0
-
-    if isinstance(member.f1, complex):
-        print("Komplexe f1!")
-        print("h =", h)
-        print("di_xu =", di_xu)
-        print("di_xo =", di_xo)
-
-    if member.f1 < member.requirements.f1:
-        penalty3 = max(pen_a * 1e2, pen_w * 1e5, pen_v * 1e3, 0)
-    else:
-        penalty3 = max(pen_w * 1e5, pen_v * 1e3, 0)
+    #für rc_rec wird kein Schwingungsnachweis geführt
+    penalty3 = 0
 
     # define penalty4, if fire resistance is not fulfilled
     member.get_fire_resistance()
@@ -832,14 +750,7 @@ def rc_rib_rqs(var, add_arg, alg="basinhoppin"):
     penalty2 = 1e8 * max(d1, d2, d3, 0)
 
     # define penalty3, if SLS2 (vibrations) are not fulfilled
-    #pen_a = member.a_ed - member.requirements.a_cd  # Grössenordnung 1e-2
-    #pen_w = member.wf_ed - member.requirements.w_f_cdr1 * member.r1  # HBT S. 48. r2 wird gleich 1 gesetzt
-    # (Störungen im benachbarten Feld akzeptiert)  # Grössenordnung 1e-5
-    #pen_v = member.ve_ed - member.ve_cd  # Grössenordnung 1e-3
-    #if member.f1 < member.requirements.f1:
-    #    penalty3 = max(pen_a * 1e2, pen_w * 1e5, pen_v * 1e3, 0)
-    #else:
-    #    penalty3 = max(pen_w * 1e5, pen_v * 1e3, 0)
+    #für rc_rib wird kein Schwingungsnachweis geführt
     penalty3 = 0
 
     # define penalty4, if fire resistance is not fulfilled

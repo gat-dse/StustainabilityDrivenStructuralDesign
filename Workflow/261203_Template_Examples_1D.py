@@ -26,7 +26,7 @@ DEFAULTS = {
                                 # "mind" (Mindestanforderungen, FLOORS_mind) or "erh" (erhoehte Anf., FLOORS_erh)
     "basetype": "epd",          # data basis: "epd" (product EPDs) or "kbob" (generic KBOB v9.0 values)
     "alg": "TPE",               # rc sections: "basinhoppin" or "TPE" (wd_rec / wd_rib use their own algorithm)
-    "max_iter": 50,             # max. number of iterations per optimization. Higher value leads to better results
+    "max_iter": 100,             # max. number of iterations per optimization. Higher value leads to better results
     "lengths": [4, 6, 8, 10, 12],  # system lengths [m], at least 2 values
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
     "optima": ["GWP"],          # "GWP" (min. GWP), "h" (min. height); several possible; wd_rec ignores this
@@ -54,10 +54,10 @@ DEFAULTS = {
 # "wd_rec"   | "Vollholz", "Vollholz_Anhydrit"
 # "wd_rib"   | "Hohlkasten", "Hohlkasten_Anhydrit"
 RUNS = [
-    {"crsec_type": "rc_rec", "floor": "massiv", "max_iter": 10},
-    {"crsec_type": "rc_rib", "floor": "Schuettung", "max_iter": 10},
-    {"crsec_type": "wd_rec", "floor": "Vollholz", "max_iter": 10},
-    {"crsec_type": "wd_rib", "floor": "Hohlkasten", "max_iter": 10},
+    {"crsec_type": "rc_rec", "floor": "massiv"},
+    {"crsec_type": "rc_rib", "floor": "Schuettung"},
+    {"crsec_type": "wd_rec", "floor": "Vollholz"},
+    {"crsec_type": "wd_rib", "floor": "Hohlkasten"},
     # {"crsec_type": "rc_rec", "floor": "massiv", "sound": "erh"},
     # {"crsec_type": "rc_rec", "floor": "massiv", "system": "Continuous 1D"},
     # {"crsec_type": "rc_rib", "floor": "Schuettung", "system": "Continuous 1D"},
