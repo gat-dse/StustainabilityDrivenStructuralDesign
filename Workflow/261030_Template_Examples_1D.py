@@ -1,5 +1,5 @@
-# TEMPLATE for running examples (2D slabs: 261030_Template_Examples_2D.py): 1D members (simple beam / continuous / two span) in reinforced concrete and wood
-# with different cross-sections and settings.
+# TEMPLATE for running examples (2D slabs: 261030_Template_Examples_2D.py): 1D members (simple beam / continuous / two span) in reinforced concrete,
+# wood and timber-concrete composite (HBV / TCC) with different cross-sections and settings.
 #
 # HOW TO USE: copy this file and only adjust PART 1 (DEFAULTS and RUNS).
 # Before the first optimization starts, all runs are checked (allowed values, allowed combinations, products in the
@@ -23,7 +23,7 @@ SAVE_BATCH = False
 DEFAULTS = {
     "system": "Simple Beam",    # "Simple Beam", "Continuous 1D", "Two span 1D 1D"
     "basetype": "epd",          # data basis: "epd" (product EPDs) or "kbob" (generic KBOB v9.0 values)
-    "alg": "TPE",               # rc sections: "basinhoppin" or "TPE" (wd_rec / wd_rib use their own algorithm)
+    "alg": "TPE",               # rc sections: "basinhoppin" or "TPE" (wd_rec / wd_rib / hbv use their own algorithm)
     "max_iter": 50,             # max. number of iterations per optimization. Higher value leads to better results
     "lengths": [4, 6, 8, 10, 12],  # system lengths [m], at least 2 values
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
@@ -31,10 +31,14 @@ DEFAULTS = {
     "g2k": 0.75e3,              # n.t. Einbauten [N/m2]
     "qk": 2e3,                  # Nutzlast [N/m2]
     "use": "Wohnen",            # building use (Nutzung), only a label in the results; qk must fit it
+    "sound": "min",             # sound insulation requirement, only a label in the results ("min": Mindestanforderungen,
+                                # "ext": erhoehte Anforderungen); the floor must fit it, see 261112_floors.py
     "min_max_only": True,       # True: per strength class 2 sections: "minmin" (lowest GWP product with MIN_MAX = 1
                                 # + lowest GWP rebar / board) and "maxmax" (highest + highest); a class with only
                                 # 1 product has no minmin / maxmax (only mean). False: every product x every
                                 # rebar / board (variant "all", much longer runtime).
+                                # hbv: timber = main material; every concrete class with the concrete
+                                # and rebar product of the same variant (minmin: all lowest GWP)
                                 # Members file: best member per span within each variant (all strength classes,
                                 # materials and t3 cases compete); only for basetype "epd", ignored for "kbob"
     "mean_gwp": True,           # True: additional "mean sections" (variant "mean"): one per strength class of the
@@ -51,11 +55,15 @@ DEFAULTS = {
 # "rc_rib"   | "Schuettung", "massiv"
 # "wd_rec"   | "Vollholz"
 # "wd_rib"   | "Hohlkasten"
+# "hbv_rec"  | "massiv", "Schuettung"   timber-concrete composite, flat slab (geometry: opt_and_plot.TCC_OPTIONS)
+# "hbv_rib"  | "massiv", "Schuettung"   timber-concrete composite, timber ribs
 RUNS = [
     {"crsec_type": "rc_rec", "floor": "massiv", "max_iter": 10},
     {"crsec_type": "rc_rib", "floor": "Schuettung", "max_iter": 10},
     {"crsec_type": "wd_rec", "floor": "Vollholz", "max_iter": 10},
     {"crsec_type": "wd_rib", "floor": "Hohlkasten", "max_iter": 10},
+    {"crsec_type": "hbv_rec", "floor": "massiv", "max_iter": 10},
+    {"crsec_type": "hbv_rib", "floor": "massiv", "max_iter": 10},
     # {"crsec_type": "rc_rec", "floor": "massiv", "system": "Continuous 1D"},
     # {"crsec_type": "rc_rib", "floor": "Schuettung", "system": "Continuous 1D"},
 ]
@@ -69,17 +77,17 @@ RUNS = [
 
 # IMPORT
 import struct_analysis  # file with code for structural analysis
+import deckenrechner_columns  # columns of the Deckenrechner database (first columns of the Members file)
 import opt_and_plot  # file with code for optimization and plotting results in a standardized way
 import pandas as pd
 import sqlite3
 import os
 import time
 import traceback
-import numbers
 from datetime import datetime
 from openpyxl.styles import PatternFill
 
-database_name = "database_261009.db"
+database_name = "database_261129.db"  # 261127: connector_TCC, creep_coef_tcc (hbv); 261129: UBP / PrE floor build-up
 results_folder = "Results"
 
 # define service limit state criteria
@@ -113,11 +121,17 @@ FLOORS = {
 FLOOR_H_CORRECTION = {"Hohlkasten": h_ins}
 
 #-----------------------------------------------------------------------------------------------------------------------
-# MATERIALS (table products, attribute material); chosen by the prefix of crsec_type
+# MATERIALS (table products, attribute material); chosen by the prefix of crsec_type (material_key)
+# hbv: the timber; the concrete (every class of ready_mixed_concrete) and rebar are added in plot_dataset
 MATERIALS = {
     "rc": ["'ready_mixed_concrete'"],
     "wd": ["'Glue_laminated_timber'", "'Solid_structural_timber'"],
+    "hbv": ["'Glue_laminated_timber'", "'Solid_structural_timber'"],
 }
+
+
+def material_key(crsec_type):
+    return crsec_type.split("_")[0]  # "rc_rib" -> "rc", "hbv_rec" -> "hbv"
 
 #-----------------------------------------------------------------------------------------------------------------------
 # ALLOWED VALUES AND COMBINATIONS
@@ -126,6 +140,7 @@ BASETYPES = ["epd", "kbob"]
 ALGS = ["TPE", "basinhoppin"]
 CRITERIA = ["ULS", "SLS1", "SLS2", "FIRE", "ENV"]
 OPTIMA = ["GWP", "h"]
+SOUNDS = ["min", "ext"]
 # floor structures that fit a cross-section type:
 #   Hohlkasten only with wd_rib (insulation lies within the box -> h_Floor is reduced by h_ins)
 #   wd_rib only with Hohlkasten (REI60 requires the Steinwolle, see FLOORS)
@@ -134,6 +149,8 @@ ALLOWED_FLOORS = {
     "rc_rib": ["Schuettung", "massiv"],
     "wd_rec": ["Vollholz"],
     "wd_rib": ["Hohlkasten"],
+    "hbv_rec": ["massiv", "Schuettung"],
+    "hbv_rib": ["massiv", "Schuettung"],
 }
 ALLOWED_KEYS = set(DEFAULTS) | {"crsec_type", "floor", "mat_names", "label"}
 
@@ -176,6 +193,8 @@ def check_run(i, entry, run):
         err.append(f"min_max_only must be True or False, got {run['min_max_only']!r}")
     if not isinstance(run["mean_gwp"], bool):
         err.append(f"mean_gwp must be True or False, got {run['mean_gwp']!r}")
+    if run["sound"] not in SOUNDS:
+        err.append(f"sound must be one of {SOUNDS}, got {run['sound']!r}")
     if not (isinstance(run["use"], str) and run["use"]):
         err.append(f"use must be a non-empty text, got {run['use']!r}")
     for key in ("g2k", "qk"):
@@ -211,11 +230,12 @@ def check_database(batch):
             if cursor.fetchone()[0] == 0:
                 err.append(f"run {run['nr']}: no product for material {mat_name} with basetype {base!r}, "
                            f"min_max_only={min_max_only}")
-        # CHECK SECONDARY MATERIALS: rebar for rc, boards for wd_rib (same queries as plot_dataset)
-        extra = {"rc": ("Steel_reinforcing_bar", "B500B"),
+        # CHECK SECONDARY MATERIALS: rebar for rc and hbv, boards for wd_rib (same queries as plot_dataset)
+        extra = {"rc": ("Steel_reinforcing_bar", "B500B"), "hbv": ("Steel_reinforcing_bar", "B500B"),
                  "wd_rib": ("%3_and_5_plywood%", "C24" if base == "epd" else None)}
-        mean_extra = {"rc": ("Steel_reinforcing_bar", "B500B"), "wd_rib": ("%3_and_5_plywood%", "C24")}
-        key = crsec[:2] if crsec[:2] == "rc" else crsec
+        mean_extra = {"rc": ("Steel_reinforcing_bar", "B500B"), "hbv": ("Steel_reinforcing_bar", "B500B"),
+                      "wd_rib": ("%3_and_5_plywood%", "C24")}
+        key = material_key(crsec) if material_key(crsec) in ("rc", "hbv") else crsec
         use_mean = run["mean_gwp"] and base == "epd"
         if key in extra and (key, base, use_mean) not in checked:
             checked.add((key, base, use_mean))
@@ -224,6 +244,21 @@ def check_database(batch):
                 if use_mean:
                     opt_and_plot.get_mean_materials(cursor, *mean_extra[key], base)
             except ValueError as e:
+                err.append(f"run {run['nr']}: {e}")
+        # hbv: concrete of every class (with creep_coef_tcc) and the connectors of the option
+        if material_key(crsec) == "hbv" and (crsec, base, use_mean) not in checked:
+            checked.add((crsec, base, use_mean))
+            try:
+                for cls in opt_and_plot.get_concrete_classes(cursor, base):
+                    opt_and_plot.get_low_high_prod_ids(cursor, "ready_mixed_concrete", cls, base)
+                    if use_mean:
+                        opt_and_plot.get_mean_materials(cursor, "ready_mixed_concrete", cls, base)
+                    cursor.execute("SELECT creep_coef_tcc FROM material_prop WHERE name = ?", [cls])
+                    if (cursor.fetchone() or [None])[0] is None:
+                        err.append(f"run {run['nr']}: concrete {cls} has no creep_coef_tcc in {database_name}")
+                for _, conn in opt_and_plot.TCC_OPTIONS[crsec]["connector_by_span"]:
+                    struct_analysis.ConnectorTCC(conn, database_name)
+            except (ValueError, sqlite3.Error) as e:
                 err.append(f"run {run['nr']}: {e}")
     connection.close()
     # floor structures: every used floor must be readable from the database
@@ -237,11 +272,11 @@ def check_database(batch):
 
 def effective_key(run):
     # fingerprint of all settings that change the result; equal keys = duplicate runs
-    # ignored settings are set to None/False: alg for wd, optima for wd_rec, min_max_only and mean_gwp for kbob
+    # ignored settings are set to None/False: alg for wd / hbv, optima for wd_rec, min_max_only and mean_gwp for kbob
     return (run["crsec_type"], run["system"], run["floor"], run["basetype"], run["max_iter"], tuple(run["lengths"]),
             tuple(run["criteria"]), tuple(run["mat_names"]), run["g2k"], run["qk"],
             run["min_max_only"] and run["basetype"] == "epd", run["mean_gwp"] and run["basetype"] == "epd",
-            None if run["crsec_type"][:2] == "wd" else run["alg"],
+            run["alg"] if material_key(run["crsec_type"]) == "rc" else None,
             None if run["crsec_type"] == "wd_rec" else tuple(run["optima"]))
 
 
@@ -257,9 +292,9 @@ def prepare_runs(runs):
         if run_errors:
             continue
         run["nr"] = i
-        run.setdefault("mat_names", MATERIALS[run["crsec_type"][:2]])
+        run.setdefault("mat_names", MATERIALS[material_key(run["crsec_type"])])
         # default label: main keys + every other setting that differs from DEFAULTS
-        extra = [f"{k}={entry[k]}" for k in ("alg", "max_iter", "lengths", "criteria", "optima", "g2k", "qk", "use", "min_max_only",
+        extra = [f"{k}={entry[k]}" for k in ("alg", "max_iter", "lengths", "criteria", "optima", "g2k", "qk", "use", "sound", "min_max_only",
                                   "mean_gwp")
                  if k in entry and entry[k] != DEFAULTS[k]]
         run.setdefault("label", ", ".join([run["crsec_type"], run["system"], run["floor"], run["basetype"]] + extra))
@@ -286,7 +321,7 @@ def prepare_runs(runs):
 
 def runs_table(batch):
     cols = ["nr", "label", "crsec_type", "system", "floor", "basetype", "alg", "max_iter", "lengths", "criteria",
-            "optima", "g2k", "qk", "use", "min_max_only", "mean_gwp", "mat_names"]
+            "optima", "g2k", "qk", "use", "sound", "min_max_only", "mean_gwp", "mat_names"]
     return pd.DataFrame([{c: (str(r[c]) if isinstance(r[c], list) else r[c]) for c in cols} for r in batch])
 
 
@@ -354,8 +389,22 @@ def wd_rib_columns(sec, feasible):  # h = rib height only; boards t2 (bottom) an
            "co2_struct [kgCO2eq/m2]": sec.co2}
     return geo, mats, co2
 
+def hbv_columns(sec, feasible):  # TCC: all values per m2 (b = 1 m); h_struct = h_c + d + h_w
+    mats = {**material_columns("timber", sec.wood_type), **material_columns("concrete", sec.concrete_type),
+            **material_columns("rebar", sec.rebar_type), "connector": sec.connector_type.name,
+            "s_connector [m]": sec.s}
+    if not feasible:
+        return {}, mats, {}
+    geo = {"h_struct [m]": sec.h, "h_c [m]": sec.h_c, "d [m]": sec.d, "h_w [m]": sec.h_w, "b_w [m]": sec.b_w,
+           "a_ribs [m]": sec.a_ribs, "b_ceff [m]": sec.b_ceff}
+    co2 = {"co2_timber [kgCO2eq/m2]": sec.co2_wood, "co2_concrete [kgCO2eq/m2]": sec.co2_concrete,
+           "co2_rebar [kgCO2eq/m2]": sec.co2_rebar, "co2_connector [kgCO2eq/m2]": sec.co2_connector,
+           "co2_struct [kgCO2eq/m2]": sec.co2}
+    return geo, mats, co2
+
 SECTION_COLUMNS = {"rc_rec": rc_rec_columns, "rc_rib": rc_rib_columns,
-                   "wd_rec": wd_rec_columns, "wd_rib": wd_rib_columns}
+                   "wd_rec": wd_rec_columns, "wd_rib": wd_rib_columns,
+                   "hbv_rec": hbv_columns, "hbv_rib": hbv_columns}
 
 
 
@@ -364,8 +413,12 @@ SECTION_COLUMNS = {"rc_rec": rc_rec_columns, "rc_rib": rc_rib_columns,
 GREEN, YELLOW, RED = "C6EFCE", "FFEB9C", "FFC7CE"
 BLOCK_COLORS = {"data source": GREEN, "design configuration": GREEN, "material selection": GREEN,
                 "structural results": YELLOW, "co2 structure": YELLOW, "final indicators": YELLOW}
-KEY_COLUMNS = ["MEd_n [kNm]", "MEd_p [kNm]", "VEd [kN]", "co2_struct [kgCO2eq/m2]"]
+KEY_COLUMNS = ["MEd_n [kNm]", "MEd_p [kNm]", "VEd [kN]", "co2_struct [kgCO2eq/m2]", "co2 Struktur [kgCO2eq/m2]"]
 COLUMN_BLOCK = {}  # column name -> block, filled by member_row
+
+
+def plot_label(run):
+    return f"{run['system']}_{run['crsec_type']}_{run['floor']}_{run['basetype']}"
 
 
 def member_row(entry, run, k):
@@ -380,7 +433,7 @@ def member_row(entry, run, k):
                            "optimum": entry["optimum"], "variant": entry["variant"]},
         "data source": {"basetype": run["basetype"], "use": run["use"]},
         "design configuration": {
-            "plot_label": f"{run['system']}_{run['crsec_type']}_{run['floor']}_{run['basetype']}",
+            "plot_label": plot_label(run),
             "label": run["label"], "run_nr": run["nr"], "dataset": entry["dataset"],
             "crsec_type": run["crsec_type"], "system": run["system"],
             **({"alg": run["alg"]} if run["crsec_type"][:2] == "rc" else {}),
@@ -398,7 +451,9 @@ def member_row(entry, run, k):
         blocks["co2 structure"] = co2
         blocks["floor build-up"] = {
             "floor": run["floor"], "h_floor [m]": fl.h_Floor, "g_floor [kN/m2]": fl.gk_area / 1e3,
-            "co2_floor [kgCO2eq/m2]": fl.co2_Floor, "co2_floor_per_year [kgCO2eq/m2a]": fl.co2_a_Floor}
+            "co2_floor [kgCO2eq/m2]": fl.co2_Floor, "co2_floor_per_year [kgCO2eq/m2a]": fl.co2_a_Floor,
+            "UBP_floor [UBP/m2]": fl.ubp_Floor, "UBP_floor_per_year [UBP/m2a]": fl.ubp_a_Floor,
+            "PrE_floor [kWh/m2]": fl.pre_Floor, "PrE_floor_per_year [kWh/m2a]": fl.pre_a_Floor}
         blocks["final indicators"] = {
             "h_tot [m]": geo["h_struct [m]"] + fl.h_Floor, "g_struct [kN/m2]": g_struct,
             "g_tot [kN/m2]": g_struct + fl.gk_area / 1e3,
@@ -412,16 +467,22 @@ def member_row(entry, run, k):
     return row
 
 
-def write_sheet(writer, name, df):
-    # writes one result sheet: colored headers per block, frozen header row and member_id, readable widths
+def write_sheet(writer, name, df, colors=None):
+    # writes one result sheet: colored headers (colors {column: color} or per block), frozen header row and first
+    # column, filter on every column, readable widths
     df.to_excel(writer, sheet_name=name, index=False)
     ws = writer.sheets[name]
     for cell in ws[1]:
-        color = RED if cell.value in KEY_COLUMNS else BLOCK_COLORS.get(COLUMN_BLOCK.get(cell.value))
+        if colors is not None:
+            color = colors.get(cell.value)
+        else:
+            color = RED if cell.value in KEY_COLUMNS else BLOCK_COLORS.get(COLUMN_BLOCK.get(cell.value))
         if color:
             cell.fill = PatternFill("solid", fgColor=color)
+        cell.value = deckenrechner_columns.header(cell.value)  # e.g. "mech_prop#concrete" -> "mech_prop"
         ws.column_dimensions[cell.column_letter].width = max(10, len(str(cell.value)) + 2)
     ws.freeze_panes = "B2"
+    ws.auto_filter.ref = ws.dimensions  # filter buttons on every column (like the Deckenrechner database)
 
 
 def all_columns(sheet_rows):
@@ -432,12 +493,14 @@ def all_columns(sheet_rows):
     return columns
 
 
-def write_excel(path, sheets, df_runs):
+def write_excel(path, sheets, df_runs, colors=None):
     # one sheet per run ({sheet name: rows}), last sheet "runs"; a run without rows (failed) has no sheet
+    # colors: optional {sheet name: {column: color}}, otherwise the colors of the column blocks
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for name, sheet_rows in sheets.items():
             if sheet_rows:
-                write_sheet(writer, name, pd.DataFrame(sheet_rows, columns=all_columns(sheet_rows)))
+                write_sheet(writer, name, pd.DataFrame(sheet_rows, columns=all_columns(sheet_rows)),
+                            None if colors is None else colors[name])
         df_runs.to_excel(writer, sheet_name="runs", index=False)
     print(f"Results saved: {path}")
 
@@ -446,66 +509,27 @@ def write_excel(path, sheets, df_runs):
 # MEMBERS FILE: per span, criterion, optimum and material variant (see min_max_only) the best feasible member
 # best: optimum "GWP" -> lowest co2_struct, optimum "h" -> lowest h_struct; the other value decides a tie
 SORT_KEYS = {"GWP": ("co2_struct [kgCO2eq/m2]", "h_struct [m]"), "h": ("h_struct [m]", "co2_struct [kgCO2eq/m2]")}
-NO_SECTION = "no feasible section"
-COLUMN_BLOCK.update({"candidates (feasible/all)": "identification", "note": "identification"})
-# names of list entries in the member attributes (instead of the index), e.g. "fire_bottom" instead of "fire[0]"
-# fire: exposed sides of the member (0: no fire, 1: fire), see struct_analysis.Member1D
-LIST_LABELS = {"fire": ("bottom", "left", "top", "right")}
-
-
-def member_attributes(obj, path="", out=None):
-    # every attribute of a member (same content and order as the old Members_*.xlsx files), the path is the column
-    # name, e.g. "section.concrete_type.fck", "system.alpha_m[0]"; an object gets its class name as value
-    if out is None:
-        out = {}
-    if obj is None or isinstance(obj, (numbers.Number, str)):
-        out[path] = obj
-    elif isinstance(obj, (list, tuple)):
-        labels = LIST_LABELS.get(path)
-        for idx, item in enumerate(obj):
-            name = f"{path}_{labels[idx]}" if labels and len(labels) == len(obj) else f"{path}[{idx}]"
-            member_attributes(item, name, out)
-    elif hasattr(obj, "__dict__"):
-        if path:
-            out[path] = type(obj).__name__
-        for attr, value in vars(obj).items():
-            member_attributes(value, f"{path}.{attr}" if path else attr, out)
-    else:
-        out[path] = str(obj)
-    return out
-
-
-def with_identification(row, candidates, note):
-    # inserts the columns "candidates (feasible/all)" and "note" after "variant"
-    out = {}
-    for key, value in row.items():
-        out[key] = value
-        if key == "variant":
-            out.update({"candidates (feasible/all)": candidates, "note": note})
-    return out
+# Members file columns: only the columns of the Deckenrechner database sheet of the section type (exact names and
+# order and header colors, see deckenrechner_columns.py)
 
 
 def best_rows(run, run_rows):
-    # one row per span, criterion, optimum and variant: the best feasible member with all its attributes, or a row
-    # with the note "no feasible section" if no member of that variant passed all checks
+    # one row per span, criterion, optimum and variant: the best feasible member, or a row with only the inputs
+    # (empty results) if no member of that variant passed all checks
     variants = [v for v in opt_and_plot.VARIANTS if any(row["variant"] == v for row, _ in run_rows)]
     out = []
     for criterion in run["criteria"]:
         for optimum in run["optima"]:
             for length in run["lengths"]:
                 for variant in variants:
-                    candidates = [(row, entry) for row, entry in run_rows
-                                  if (row["criterion"], row["optimum"], row["l_tot [m]"], row["variant"])
-                                  == (criterion, optimum, length, variant)]
-                    feasible = [(row, entry) for row, entry in candidates if row["feasible"]]
-                    count = f"{len(feasible)}/{len(candidates)}"
-                    if feasible:
-                        row, entry = min(feasible, key=lambda m: tuple(m[0][k] for k in SORT_KEYS[optimum]))
-                        out.append({**with_identification(row, count, ""), **member_attributes(entry["member"])})
-                    else:
-                        out.append(with_identification(
-                            {"member_id": None, "criterion": criterion, "optimum": optimum, "variant": variant},
-                            count, NO_SECTION) | {"run_nr": run["nr"], "feasible": False, "l_tot [m]": length})
+                    feasible = [(row, entry) for row, entry in run_rows
+                                if (row["criterion"], row["optimum"], row["l_tot [m]"], row["variant"])
+                                == (criterion, optimum, length, variant) and row["feasible"]]
+                    row, entry = (min(feasible, key=lambda m: tuple(m[0][k] for k in SORT_KEYS[optimum]))
+                                  if feasible else ({}, None))
+                    out.append(deckenrechner_columns.deckenrechner_row(
+                        run, criterion, variant, length, entry, run["crsec_type"], run["system"], plot_label(run),
+                        is_2d=False, member_id=row.get("member_id")))
     return out
 
 
@@ -566,7 +590,8 @@ run_rows = {run["nr"]: [(row, entry) for row, entry in rows if row["run_nr"] == 
 # Members file: best member per span and variant
 write_excel(os.path.join(results_folder, f"{timestamp}_Members_1D.xlsx"),
             {f"{run['nr']:02d}": best_rows(run, run_rows[run["nr"]]) if run_rows[run["nr"]] else []
-             for run in batch}, df_runs)
+             for run in batch}, df_runs,
+            {f"{run['nr']:02d}": deckenrechner_columns.header_colors(run["crsec_type"]) for run in batch})
 # batch file (optional): every optimized member
 if SAVE_BATCH:
     write_excel(os.path.join(results_folder, f"{timestamp}_batch_1D.xlsx"),

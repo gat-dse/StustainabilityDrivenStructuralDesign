@@ -26,10 +26,13 @@
 # - Rechteckquerschnitte
 # - Anforderungen (Durchbiegung usw.)
 
+import copy
 import sqlite3  # import modul for SQLite
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, root_scalar
 import math
+
+g = 10.0  # simplified gravitational acceleration [m/s^2] (used for specific_weight of materials, as in SDSD_Bieg)
 
 def per_kg(v):
     # transform a per-tonne value from the database to per kg; empty values (e.g. UBP/GE of EPD rows) give NaN
@@ -66,8 +69,11 @@ class Wood:
         self.graue_energie = per_kg(ge)  # transform unit from [kWh oil-eq/t] to [kWh oil-eq/kg]
 
         self.density = float(density)
+        self.specific_weight = self.density * g  # [N/m^3] from product density (used by TCC)
+        self.kdef = self.creep_coef  # k_def acc. to EN 1995-1-1 (= phi in SIA 265), name used by TCC
         self.cost = 0
         self.cost2 = 0
+        self.construction_time = 0.0  # [h/m^3] no T_construction column in this database (used by TCC)
         self.fmd = self.get_design_values()
 
     def get_design_values(self, gamma_m=1.7, eta_m=1, eta_t=1, eta_w=1):  # calculate design values
@@ -95,6 +101,13 @@ class ReadyMixedConcrete:
             # Hier könnte man einen Standardwert setzen oder das Programm sauber beenden
         else:
             self.fck, self.fctm, self.Ecm, self.weight, self.creep_coef = result[0]
+        # creep coefficient for timber-concrete composite (TCC), column since database_261127 (see Excel notes):
+        # CEN/TS 19103 Tab. 7.1 covers phi = 2.5 ... 3.5. None for older databases without the column.
+        try:
+            cursor.execute("SELECT creep_coef_tcc FROM material_prop WHERE name=" + mech_prop)
+            self.creep_coef_tcc = cursor.fetchall()[0][0]
+        except sqlite3.OperationalError:
+            self.creep_coef_tcc = None
         #self.fck, self.fctm, self.Ecm, self.weight, self.creep_coef = result[0]
         
         
@@ -114,8 +127,10 @@ class ReadyMixedConcrete:
         self.graue_energie = per_kg(ge)  # transform unit from [kWh oil-eq/t] to [kWh oil-eq/kg]
 
         self.density = float(density)
+        self.specific_weight = self.density * g  # [N/m^3] from product density (used by TCC)
         self.cost = 0
         self.cost2 = 0
+        self.construction_time = 0.0  # [h/m^3] no T_construction column in this database (used by TCC)
         self.dmax = dmax
         self.fcd, self.tcd, self.ec2d = self.get_design_values()
 
@@ -154,13 +169,54 @@ class SteelReinforcingBar:
         self.graue_energie = per_kg(ge)  # transform unit from [kWh oil-eq/t] to [kWh oil-eq/kg]
 
         self.density = float(density)
+        self.specific_weight = self.density * g  # [N/m^3] from product density (used by TCC)
         self.cost = 0
+        self.construction_time = 0.0  # [h/m^3] no T_construction column in this database (used by TCC)
         self.fsd = self.get_design_values()
 
     def get_design_values(self, gamma_s=1.15):  # calculate design values
         fsd = self.fsk / gamma_s  # SIA 262, 2.3.2.5, Formel (4)
         return fsd
 
+class ConnectorTCC:
+    # defines properties of connectors for timber-concrete composite slabs
+    # Table connector_TCC (sheet in the Datenbankdefinition since 261127): name, type (screw / notch), d, L [m],
+    # K_ser [N/m], Cost [CHF/pc], T_construction [h/pc], steel_PRO_ID_kbob (steel product of screws).
+    # Environmental values per connector [kg CO2-eq/pc, UBP/pc, kWh oil-eq/pc] from the steel mass of the screw:
+    #   m = pi*d^2/4 * L * DENSITY (nominal diameter, conservative); notches (kerve) have no steel -> 0.
+    # steel_prod_id: PRO_ID of the steel product; None -> steel_PRO_ID_kbob from the table (KBOB 06.012).
+    # For EPD runs the template passes the steel product of the material variant (minmin / mean / maxmax).
+    def __init__(self, mech_prop, database, steel_prod_id=None):
+        self.mech_prop = mech_prop
+        connection = sqlite3.connect(database)  # SDSD_Bieg used paths.db_path(); this repo passes the file name directly
+        cursor = connection.cursor()
+        # get mechanical properties, cost and geometry from database
+        inquiry = ("SELECT name, type, d, L, K_ser, Cost, T_construction, steel_PRO_ID_kbob FROM connector_TCC "
+                   "WHERE name=" + mech_prop)
+        cursor.execute(inquiry)
+        result = cursor.fetchall()
+        if not result:
+            raise ValueError(f"connector {mech_prop} not found in table connector_TCC of {database}")
+        (self.name, self.type, self.d, self.L, self.K_ser, self.cost, self.construction_time,
+         steel_kbob) = result[0]
+
+        # steel mass and environmental values per connector
+        self.steel_prod_id, self.steel_mass = None, 0.0
+        self.GWP, self.UBP, self.graue_energie = 0.0, 0.0, 0.0
+        if self.type == "screw":
+            self.steel_prod_id = int(steel_prod_id if steel_prod_id is not None else steel_kbob)
+            inquiry = ("SELECT DENSITY, Total_GWP, Total_UBP, Graue_Energie FROM products WHERE PRO_ID="
+                       + str(self.steel_prod_id))
+            cursor.execute(inquiry)
+            density, gwp, ubp, ge = cursor.fetchall()[0]
+            self.steel_mass = math.pi * self.d ** 2 / 4 * self.L * float(density)  # [kg/pc]
+            self.GWP = self.steel_mass * float(gwp) / 1e3  # [kg CO2-eq/pc], DB value per tonne
+            self.UBP = self.steel_mass * per_kg(ubp)  # [UBP/pc], NaN for EPD rows without UBP
+            self.graue_energie = self.steel_mass * per_kg(ge)  # [kWh oil-eq/pc]
+        connection.close()
+
+    def get_design_values(self):
+        return self.K_ser 
 
 #DEFINITIONS OF GEOMETRIC CLASSES (ALSO SPECIFIED FOR DIFFERENT MATERIALS)-----------------------------------------------------------------------------------------------------------------------
 #-----------------------------------------------------------------------------------------------------------------------
@@ -1350,6 +1406,9 @@ class RibWood(SupStrucRibWood):
          #t0 = 60
          #max_t = minimize(RectangularWood.fire_minimizer, t0, args=[member], bounds=bnds)
          #t_max = max_t.x[0]
+        # LLICHECK (27.11.2026, not changed): t2, t3, h are in [m] but compared with [mm] limits (t2 >= 50 ...)
+        # -> always resistance = 0; 'b' is undefined (bw?), only not crashing because t2 >= 26 is never true;
+        # the if-chain overwrites 90/60 with 30/0 (if/elif order). wd_rib fire is switched off in the optimizer.
         t2 = section.t2
         t3 = section.t3
         bw = section.bw
@@ -1386,6 +1445,431 @@ class RibWood(SupStrucRibWood):
     #     rem_sec = RectangularWood(section.wood_type, b_fire, h_fire)
     #     return rem_sec
 
+#................................................................
+class SupStrucTCC(Section): #takes the geometric parameters of the TCC cross-section as input parameters and calculates the geometric cross-sectional values
+    def __init__(self, section_type, a_ribs, h_c, h_w, b_w, d, l0):
+        super().__init__(section_type)
+        self.a_ribs = a_ribs  # spacing of timber beams [m]  
+        self.h_c = h_c  # height of concrete layer [m]
+        self.h_w = h_w  # height of timber beam [m]
+        self.d = d  # thickness of formwork [m]
+        self.h = h_c + h_w + d  # total height of cross section
+        self.b_w = b_w  # width of timber beam [m]
+        self.l0 = l0  # distance between moment zero points in span direction [m] -> CKECK IF ADAPTS TO STATIC SYSTEM LATER
+        self.b_ceff = self.calc_beff(a_ribs, b_w, l0)  # effective width of concrete layer [m]
+        self.A_w = self.calc_area(h_w, b_w)  # area of timber beam [m^2]
+        self.A_c = self.calc_area(h_c, self.b_ceff)  # area of concrete layer according to effective width [m^2]
+        self.I_yw = self.calc_moment_of_inertia(h_w, b_w)  # moment of inertia of timber beam [m^4]
+        self.I_yc = self.calc_moment_of_inertia(h_c, self.b_ceff)  # moment of inertia of concrete layer according to effective width [m^4]
+        self.w = 0.0 
+
+    def calc_beff(self, a_ribs, b_w, l0):
+        # in: spacing of timber beams [m], width of timber beam [m]
+        # out: effective width of concrete layer according to SIA 262 [m]
+        b_effi = min(0.2*(a_ribs-b_w)/2+0.1*l0, 0.2*l0) 
+        b_ceff = min(2*b_effi + b_w, a_ribs)
+        return b_ceff
+    
+    def calc_area(self, h, b):
+        # in: height of layer [m], width of layer [m]
+        # out: area of layer [m^2]
+        A = h * b
+        return A
+    
+    def calc_moment_of_inertia(self, h, b):
+        # in: height of layer [m], width of layer [m]
+        # out: moment of inertia of layer [m^4]
+        I_y = b * h**3 / 12
+        return I_y
+    
+    def calc_weight(self, wood_material, concrete_material, rebar_material=None, wood_volume=None,
+                    concrete_volume=None, reinforcement_volume=0.0):
+        # out: product-specific TCC weight per floor area [N/m2]
+        wood_volume = self.A_w / self.a_ribs if wood_volume is None else max(wood_volume, 0.0)
+        concrete_volume = self.h_c if concrete_volume is None else max(concrete_volume, 0.0)
+        rebar_weight = 0.0 
+        if rebar_material is not None:
+            rebar_weight = rebar_material.specific_weight * max(reinforcement_volume, 0.0)
+        return (
+            wood_material.specific_weight * wood_volume
+            + concrete_material.specific_weight * concrete_volume
+            + rebar_weight
+        )
+
+class TCC(SupStrucTCC):
+    def __init__(self, concrete_type, rebar_type, wood_type, connector_type, s, a_ribs, h_c, h_w, b_w, d, l0, xi=0.02,
+                 phi_c=None):
+        section_type = "tcc"
+        super().__init__(section_type, a_ribs, h_c, h_w, b_w, d, l0)
+        # phi_c: creep coefficient of the concrete layer. None -> DB column material_prop.creep_coef_tcc (2.5,
+        # lower value of CEN/TS 19103 Tab. 7.1, as SDSD_Bieg), not the general creep_coef (2.0). Explicit value
+        # overrides the DB (e.g. sensitivity checks).
+        if phi_c is None:
+            phi_c = getattr(concrete_type, "creep_coef_tcc", None)
+            if phi_c is None:
+                raise ValueError(f"no creep_coef_tcc for concrete {concrete_type.mech_prop} in the database "
+                                 "(column exists since database_261127.db); pass phi_c explicitly")
+        self.phi_c = float(phi_c)
+        self.concrete_type = concrete_type
+        self.rebar_type = rebar_type
+        self.wood_type = wood_type
+        self.connector_type = connector_type
+        self.qs_class_n, self.qs_class_p = [3, 3] 
+
+        self.s = s  # spacing of connectors [m]
+        self.gamma_ULS, self.gamma_SLS, self.psi_ULS, self.psi_SLS = self.calc_gamma()
+        # Reinforcement: one mesh Ø6 @ 150 laid in the middle of the concrete layer (h_c/2),
+        # two orthogonal bar directions. Defined before calc_mu(), which uses rebar_d / rebar_s.
+        self.rebar_d = 0.006 # Only one rebar size -> only field moment counts
+        self.rebar_s = 0.150
+        self.rebar_layers = 2
+
+        self.EI_ULS, self.EI_SLS, self.a_ULS, self.a_SLS = self.calc_EIeff()
+        self.Mu = self.calc_mu() #Nm/m'
+        self.Vu = self.calc_vu() #N/m'
+
+        self.rebar_volume = self.calc_tcc_rebar_volume_per_area(self.rebar_d, self.rebar_s, self.rebar_layers) # m^3/m^2
+        wood_volume = self.d + self.A_w / self.a_ribs           # m^3/m^2
+        concrete_volume = max(self.h_c - self.rebar_volume, 0.0)    # m^3/m^2
+        connector_gwp = getattr(self.connector_type, "GWP", 0.0) / (self.s * self.a_ribs) 
+        self.volume_wood = wood_volume
+        self.volume_concrete = concrete_volume
+        self.volume_reinforcement = self.rebar_volume
+        self.co2_wood = wood_volume * self.wood_type.GWP * self.wood_type.density
+        self.co2_concrete = concrete_volume * self.concrete_type.GWP * self.concrete_type.density
+        self.co2_rebar = self.rebar_volume * self.rebar_type.GWP * self.rebar_type.density
+        self.co2_connector = connector_gwp
+        # INCOMPLETE (27.11.2026): cost and construction_time currently contain ONLY the connectors (Cost,
+        # T_construction from sheet connector_TCC, source SDSD_Bieg). Material cost / construction time are 0 in
+        # this repo (Cost column empty, construction_time = 0 in the material classes) -> not comparable with other
+        # sections, not used in any evaluation.
+        self.cost_wood = wood_volume * self.wood_type.cost
+        self.cost_concrete = concrete_volume * self.concrete_type.cost
+        self.cost_rebar = self.rebar_volume * self.rebar_type.cost
+        self.cost_connector = self.connector_type.cost / (self.s * self.a_ribs)
+        self.co2 = self.co2_wood + self.co2_concrete + self.co2_rebar + self.co2_connector  # [kg_CO2_eq/m2]
+        self.cost = self.cost_connector + self.cost_wood + self.cost_concrete + self.cost_rebar  # [CHF/m2]
+        self.construction_time = (self.connector_type.construction_time / (self.s * self.a_ribs)
+                                  + wood_volume * self.wood_type.construction_time
+                                  + concrete_volume * self.concrete_type.construction_time
+                                  + self.rebar_volume * self.rebar_type.construction_time)  # [h/m2]
+        self.g0k = self.calc_weight(
+            self.wood_type,
+            self.concrete_type,
+            self.rebar_type,
+            wood_volume,
+            concrete_volume,
+            self.rebar_volume,
+        )
+        self.w = self.g0k
+        # All TCC values (EI, Mu, Vu, g0k, co2) are per 1 m of slab width. Member1D in this repo multiplies area
+        # loads with section.b and divides stiffness/mass by section.b, so b = 1 m keeps the units consistent.
+        self.b = 1.0  # [m]
+        self.g0k_b = self.g0k / self.b  # [N/m2]
+        self.ubp = (wood_volume * self.wood_type.UBP * self.wood_type.density
+                    + concrete_volume * self.concrete_type.UBP * self.concrete_type.density
+                    + self.rebar_volume * self.rebar_type.UBP * self.rebar_type.density
+                    + self.connector_type.UBP / (self.s * self.a_ribs))  # [UBP/m2]
+        self.graue_energie = (wood_volume * self.wood_type.graue_energie * self.wood_type.density
+                              + concrete_volume * self.concrete_type.graue_energie * self.concrete_type.density
+                              + self.rebar_volume * self.rebar_type.graue_energie * self.rebar_type.density
+                              + self.connector_type.graue_energie / (self.s * self.a_ribs))  # [kWh oil-eq/m2]
+        self.ei1 = self.EI_SLS[0]  # elastic stiffness at t=0 for SLS checks
+        self.xi = xi # given by Default
+        self.ei_b = self.concrete_type.Ecm * self.h_c**3 / 12  # stiffness perpendicular to direction of span per m witdh
+        self.phi = 1 #dummy that is not used, but needed that nothing crashes
+        
+        # Positive capacities (dummy values)
+        self.mu_max = float("nan")
+        self.vu_p = float("nan")
+        # Negative capacities (Never used, just here to prevent crashes)
+        self.mu_min = 0.0
+        self.vu_n = 0.0
+
+        self.variant = "flat" if self.b_w >= self.a_ribs else "ribs"  # flat slab or ribs (fire sides, plot)
+        self.h_installation = self.get_h_installation() # height available for installation of services. In case of box beam floor, this is the web height.
+        # Define string as plot label that names connector type and fixed geometric parameters of TCC for plotting purposes
+        #self.plot_label = f"TCC: {connector_type.name}, b_w={b_w}m, a_ribs={a_ribs}, s={s}m, d={d}m"
+    @staticmethod
+    def calc_tcc_rebar_volume_per_area(di=0.006, spacing=0.150, n_layers=2): #lliTODO decide on one diameter -> why default at 1cm
+        # one slab of 1x1 = bxb
+        # number of rebars i = b/s
+        # out: n_layers * (A*b*i/b^2) [m^3/m^2]
+        return n_layers * np.pi * di ** 2 / 4 / spacing
+
+    def get_h_installation(self):
+        if self.b_w == self.a_ribs: #Solid slab
+            c_nom_tcc = 0.02  # [m] SIA 262 4.3.10.6.1 Tabelle 16
+            return max(self.h_c - c_nom_tcc*2,0) 
+        else: #Ribbed slab
+            return self.h_w
+    
+    def calc_gamma(self):
+        # Initialize array for gamma values at different time points
+        gamma_ULS = np.zeros(2) #gamma_ULS[0] for t=0, gamma_ULS[1] for t=inf
+        gamma_SLS = np.zeros(2) #gamma_SLS[0] for t=0, gamma_SLS[1] for t=inf
+
+        # Initialize 2x3 array for psi values at different time points for concrete, wood, and connector for ULS
+        psi_ULS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=inf; Columns: 0 for concrete, 1 for wood, 2 for connector
+        # Initialize 2x3 array for psi values at different time points for concrete, wood, and connector for SLS
+        psi_SLS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=inf; Columns: 0 for concrete, 1 for wood, 2 for connector
+
+        # All psi at t=0 are 0 #CHECK before "are 1"
+        psi_ULS[0, :] = 0
+        psi_SLS[0, :] = 0
+
+        # t_0
+        gamma_ULS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * 2/3 * self.l0**2))
+        gamma_SLS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * self.l0**2))
+
+        # Note: there is also an easier verfication process documented in the Lignum Holzbautabellen S.78
+        # Precompute common terms for interpolation
+        # wood_type.kdef is set in Wood from the DB column creep_coef; phi_c is a TCC argument (see __init__)
+        # psi_conc at t=inf acc. to CEN/TS 19103, Table 7.1 -> see psi_conc_inf()
+
+        # ULS
+        # psi t=inf
+        psi_ULS[1, 0] = self.psi_conc_inf(gamma_ULS[0], self.phi_c, self.wood_type.kdef)  # psi t=inf for concrete
+        psi_ULS[1, 1] = psi_ULS[1, 2] = 1 # psi t=inf for wood and connector
+        # Calculate gamma ULS at t=inf
+        E_c_ULSinf = self.concrete_type.Ecm / (1 + psi_ULS[1, 0] * self.phi_c)
+        K_ULSinf = self.connector_type.K_ser * 2/3 / (1 + psi_ULS[1, 2] * self.wood_type.kdef * 2)    # k'_def = 2*k_def -> wood_type.kdef = k_def (Was wood_type.phi before)
+        gamma_ULS[1] = 1 / (1 + np.pi**2 * E_c_ULSinf * self.A_c * self.s / (K_ULSinf * self.l0**2)) # gamma ULS at t=inf
+
+        # SLS
+        # psi t=inf
+        psi_SLS[1, 0] = self.psi_conc_inf(gamma_SLS[0], self.phi_c, self.wood_type.kdef)  # psi t=inf for concrete
+        psi_SLS[1, 1] = psi_SLS[1, 2] = 1 # psi t=inf for wood and connector
+        # Calculate gamma SLS at t=inf
+        E_c_SLSinf = self.concrete_type.Ecm / (1 + psi_SLS[1, 0] * self.phi_c)
+        K_SLSinf = self.connector_type.K_ser / (1 + psi_SLS[1, 2] * self.wood_type.kdef * 2)
+        gamma_SLS[1] = 1 / (1 + np.pi**2 * E_c_SLSinf * self.A_c * self.s / (K_SLSinf * self.l0**2)) # gamma SLS at t=inf
+
+        #gamma must be between 0...1
+        gamma_ULS = np.clip(gamma_ULS, 0.0001, 1)
+        gamma_SLS = np.clip(gamma_SLS, 0.0001, 1)
+
+        return gamma_ULS, gamma_SLS, psi_ULS, psi_SLS
+    
+
+    @staticmethod
+    def psi_conc_inf(gamma_1, phi_c, kdef):
+        # Creep modification factor of the concrete for t = inf acc. to CEN/TS 19103, Table 7.1
+        # (slab systems b_tim = b_conc and beam systems b_conc,ef/b_tim > 5), gamma_1 = gamma at t = 0.
+        # Table values for phi = 2.5 and 3.5 and k_def = 0.6 and 0.8, linear interpolation (footnote a).
+        # Fixed 27.11.2026: the version taken from SDSD_Bieg had the phi end points swapped (it returned the
+        # phi = 3.5 row for phi = 2.5).
+        # Outside 2.5 <= phi_c <= 3.5 / 0.6 <= kdef <= 0.8 the interpolation is extrapolated (not covered by the TS).
+        psi_25_06 = 2.0 - 0.5 * gamma_1 ** 1.9   # phi = 2.5, k_def = 0.6
+        psi_25_08 = 1.8 - 0.3 * gamma_1 ** 2.5   # phi = 2.5, k_def = 0.8
+        psi_35_06 = 2.6 - 0.8 * gamma_1 ** 2     # phi = 3.5, k_def = 0.6
+        psi_35_08 = 2.3 - 0.5 * gamma_1 ** 2.6   # phi = 3.5, k_def = 0.8
+        r_phi = (phi_c - 2.5) / (3.5 - 2.5)
+        r_kdef = (kdef - 0.6) / (0.8 - 0.6)  # k_def of the timber (EN 1995-1-1; service class 1: 0.6)
+        psi_06 = psi_25_06 + (psi_35_06 - psi_25_06) * r_phi
+        psi_08 = psi_25_08 + (psi_35_08 - psi_25_08) * r_phi
+        return psi_06 + (psi_08 - psi_06) * r_kdef
+
+    def calc_EIeff(self):
+        # Initialize arrays for effective stiffness at ULS and SLS
+        EI_ULS = np.zeros(2) #EI_ULS[0] for t=0, EI_ULS[1] for t=inf
+        EI_SLS = np.zeros(2) #EI_SLS[0] for t=0, EI_SLS[1] for t=inf
+        # Initialize 2x2 array for a_i values at ULS and SLS
+        a_ULS = np.zeros((2, 2)) #Rows for t=0, t=inf, Columns for concrete and wood 
+        a_SLS = np.zeros((2, 2)) #Rows for t=0, t=inf, Columns for concrete and wood 
+
+        # Calculate lever arms (a_i) & effective stiffness (EI) for ULS at different time points i
+        for i in range(2):  # Only t=0 and t=inf
+            Ec = self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.phi_c) 
+            Ew = self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef)
+            a_ULS[i, 1] = (self.gamma_ULS[i] * Ec * self.A_c*((self.h_c+self.h_w)/2+self.d)) / ((self.gamma_ULS[i] * Ec * self.A_c + Ew * self.A_w)) #a_wood at ULS
+            a_ULS[i, 0] = ((self.h_c+self.h_w)/2 + self.d) - a_ULS[i,1] #a_concrete at ULS
+            EI_ULS[i] += Ec*(self.I_yc + self.gamma_ULS[i]*self.A_c*a_ULS[i,0]**2)/self.a_ribs #divide by a_ribs to get per m of total width
+            EI_ULS[i] += Ew*(self.I_yw + self.A_w*a_ULS[i,1]**2)/self.a_ribs #divide by a_ribs to get per m of total width
+
+        # Calculate lever arms (a_i) & effective stiffness (EI) for SLS at different time points i
+        for i in range(2):  # Only t=0 and t=inf
+            Ec = self.concrete_type.Ecm/(1+self.psi_SLS[i,0]*self.phi_c) #Ec,0 or Ec,inf 
+            Ew = self.wood_type.Emmean/(1+self.psi_SLS[i,1]*self.wood_type.kdef) #Ew,0 or Ew,inf 
+            a_SLS[i, 1] = (self.gamma_SLS[i] * Ec * self.A_c*((self.h_c+self.h_w)/2+self.d)) / ((self.gamma_SLS[i] * Ec * self.A_c + Ew * self.A_w)) #a_wood at SLS
+            a_SLS[i, 0] = ((self.h_c+self.h_w)/2 + self.d) - a_SLS[i,1] #a_concrete at SLS
+            EI_SLS[i] += Ec*(self.I_yc + self.gamma_SLS[i]*self.A_c*a_SLS[i,0]**2)/self.a_ribs #divide by a_ribs to get per m of total width
+            EI_SLS[i] += Ew*(self.I_yw + self.A_w*a_SLS[i,1]**2)/self.a_ribs #divide by a_ribs to get per m of total width          
+        
+        return EI_ULS, EI_SLS, a_ULS, a_SLS
+    
+    def calc_mu(self):
+        # Field moment resistance mu[0] (t=0), mu[1] (t=inf) in [Nm/m']
+        #
+        # Approach:
+        #   1) Composite section, gamma-method (EN 1995-1-1 Annex B), linear-elastic, uncracked concrete.
+        #   2) Concrete slab alone (reinforced, cracked) as lower bound for t=0: m_cmin, cracking moment mr.
+        #   3) mu[0] = max(composite, slab alone)
+        mu = np.zeros(2) #mu[0] for t=0, mu[1] for t=inf
+
+        # Get material properties for concrete and wood at design level ULS
+        fcd = self.concrete_type.fcd
+        fctm = self.concrete_type.fctm
+        fmd = self.wood_type.fmd
+
+        # k_mod to account for wood stiffness reduction due to load duration EN1995-1-1 (same as eta_t in SIA 265)
+        k_mod = 1
+
+        # --- 1) Composite section (gamma-method) --------------------------------------------------
+        for i in range(2):
+            if i == 1: #t=inf, apply k_mod for wood stiffness reduction
+                k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
+            Ec = self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.phi_c)
+            Ew = self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef)
+            ga_c = self.gamma_ULS[i]*self.a_ULS[i,0] # distance neutral axis -> centroid concrete
+
+            # a) concrete top edge, compression
+            mu_c_sup = fcd * self.EI_ULS[i] / Ec * 1/(ga_c + self.h_c/2)
+            # b) timber bottom edge
+            # NOTE: simplified check -> combined check sigma_t/f_t + sigma_m/f_m <= 1 (EN 1995-1-1 Annex B) is not respected here 
+            mu_w_inf = fmd * k_mod * self.EI_ULS[i] / Ew * 1/(self.a_ULS[i,1] + self.h_w/2)
+            # c) concrete bottom edge, tension (only if neutral axis lies in the concrete)
+            if ga_c < self.h_c/2:
+                mu_c_inf = fctm * self.EI_ULS[i] / Ec * 1/(self.h_c/2 - ga_c) # |sigma_1,inf| = fctm
+            else:
+                mu_c_inf = np.inf # whole concrete slab in compression
+
+            mu[i] = min(mu_c_sup, mu_w_inf, mu_c_inf)
+
+        # --- 2) Concrete slab alone (lower bound, t=0 only) -----------------------------------------
+        d = self.h_c/2 #effective depth of reinforcement, central mesh at mid-depth of the concrete layer
+
+        # As,min acc. to EN 1992-1-1:2023, 12.2(2) Eq. (12.1): M_R,min(As,min*fyk) >= M_cr(fctm), M_cr = fctm*b*h_c^2/6, z ≈ 0.9d
+        # -> As,min = fctm*b*h_c^2/6 / (fyk*0.9*d); e.g. h_c = 80 mm, d = 40 mm, C30/37, B500: ≈ 172 mm²/m (mesh Ø6 @ 150 = 188 mm²/m -> ok)
+        # A_s = self.concrete_type.fctm*self.b_ceff*self.h_c**2/6 / (self.rebar_type.fsk*0.9*d)
+        # A_s = np.pi*self.rebar_d**2/4 / self.rebar_s * self.b_ceff # actual reinforcement: bars in span direction of the central mesh (Ø6 @ 150 -> 188 mm²/m)
+        A_s = 0.002*self.b_ceff*self.h_c/2 # original version: 0.2 % of half the concrete height
+        
+        m_cmin = A_s * self.rebar_type.fsd * (d - A_s * self.rebar_type.fsd / (2 * self.b_ceff * fcd)) # T=C <-> As*fsd = fcd*beff*a & As*fsd*(d-a/2)=Md -> Formula presented 
+        mr = self.b_ceff * self.h_c ** 2 / 6 * 1.3 * self.concrete_type.fctm  #cracking moment σ = M / W ->  M_r mit fctk0,95 = 1,3 fctm (SIA 262 Gl. 8, Ziff. 4.2.1.14)
+
+        # --- 3) Governing value --------------------------------------------------------------------
+        mu[0] = max(mu[0], max(m_cmin/self.a_ribs, mr/self.a_ribs)) #ensure that the moment resistance is at least as high as the cracking moment and the moment resistance of the minimal reinforced concrete section, divide by a_ribs to get per m of total width
+        return mu
+    
+    def calc_vu(self):
+        # Shear resistance
+        # Initialize array for v_u at different time points
+        vu = np.zeros(2) #vu[0] for t=0, vu[1] for t=inf
+
+        # Get material properties for wood at design level ULS
+        fvd = self.wood_type.fvd
+
+        # k_mod to account for wood stiffness reduction due to load duration EN1995-1-1 (same as eta_t in SIA 265)
+        k_mod = 1
+
+        # Calculate m_u at ULS for t=0, t=inf in [N/m']
+        for i in range(2): 
+            if i == 1: #t=inf, apply k_mod for wood stiffness reduction
+                k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
+            vu[i] = (2*fvd * k_mod * self.EI_ULS[i] / (self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef))*1/(self.a_ULS[i,1]+self.h_w/2)**2) #N/m'  ->  τ₂,max =(Vd/2*I_ef)*(a+h_w/2)^2
+
+        return vu
+    
+    @staticmethod
+    def fire_resistance(member):
+        t_max_limit = max(60.0, member.requirements.t_fire)
+        
+        # Check interval endpoints first
+        diff_0 = TCC.fire_minimizer(0.0, member)
+        if diff_0 < 0:
+            return 0.0 # member fails even at t=0, so fire resistance is 0 minutes  
+        diff_max = TCC.fire_minimizer(t_max_limit, member)
+        if diff_max > 0:
+            return t_max_limit
+            
+        # Find the root between 0 and t_max_limit 
+        try:
+            sol = root_scalar(TCC.fire_minimizer, args=(member,), bracket=[0.0, t_max_limit],  method='brentq')
+            if sol.converged:
+                return sol.root
+            else:
+                return 0.0
+        except ValueError:
+            return 0.0 
+
+    @staticmethod
+    def fire_minimizer(t, member):
+        
+        if isinstance(t, (list, np.ndarray)):
+            t_val = float(t[0])
+        else:
+            t_val = float(t)
+            
+        qd_fire = member.psi[2] * member.qk + member.gk # Ed Einwirkung nach SIA 260
+
+        rem_sec = TCC.remaining_section(member.section, member.fire, t_val)
+
+        if rem_sec is None: # timber burned through (or section invalid) -> no resistance left at this t
+            return -qd_fire
+
+        mu_fire = 1.8 * rem_sec.Mu[0] # SIA 265 (51) -> Rd,fi ≈ 1.8 * Rd
+        vu_fire = 1.8 * rem_sec.Vu[0] # SIA 265 (51)
+        
+        # member system alpha is depending on the static system -> See class:BeamSimpleSup,BeamTwoSpan and so on
+        qd_fire_zul = min(mu_fire / (max(member.system.alpha_m) * member.system.l_tot ** 2),
+                          vu_fire / (max(member.system.alpha_v) * member.system.l_tot))     
+        return qd_fire_zul - qd_fire #return t_opt
+
+    @staticmethod
+    def remaining_section(section, fire, t, dred=0.007):
+        # Fire is a list of integers: [bottom, left, top, right] 1: means exposed to fire, 0 means not exposed to fire.
+        # For TCC ribbed, [1,1,0,1] 
+        # For TCC slab, [1,0,0,0] 
+    
+        # Wood charring rate (beta_n)
+        dcharn = section.wood_type.burn_rate #  m/min for compatibility with other dimensions in m -> EN 1995-1-2:2025
+        if t > 0:
+            d_ef = dcharn * t + dred # Effective charring depth m
+        else:
+            d_ef = 0
+
+        # Reduce timber rib width (usually exposed on left and right)
+        b_w_red = section.b_w
+        b_w_red -= d_ef*fire[1]  # Left side
+        b_w_red -= d_ef*fire[3]  # Right side
+
+        # Reduce timber rib height (exposed from bottom)
+        h_w_red = section.h_w
+        h_w_red -= d_ef*fire[0]  # Bottom
+        
+        # Wood has completely burned away -> no remaining section, fire_minimizer returns -qd_fire (no resistance at this t)
+        # (old version clamped to b_w_red = 0.06, h_w_red = 0.08, which gave a fictitious remaining section)
+        if b_w_red <= 0 or h_w_red <= 0:
+            return None
+
+        # Reduce the connector stiffness if screws are used as connectors
+        k_modFi = 1 # Modification factor for connector stiffness according to Lignum 3.1, Table 46-1
+        # DB names are "kerve_20", "kerve_30" (notches) vs. "DBS_6" ... "DBS_12" (screws) -> only screws are reduced
+        if not section.connector_type.name.startswith("kerve"):
+            a = (section.b_w - 0.03)/2 # original lateral timber cover acc. to Lignum 3.1 A46-1 (charring is included via t), assume connectors use 3cm of timber width
+            a_mm = a * 1000 # convert to mm to correctly use the formula from Lignum 3.1, Table 46-1
+            if a_mm<=0.6*t: k_modFi = 0.0001 #prevent division by zero 
+            elif a_mm<=0.8*t+3: k_modFi = (0.2*a_mm-0.12*t)/(0.2*t+3)
+            elif a_mm<= t+24: k_modFi = (a_mm*0.8-0.6*t+1.8)/(0.2*t+21)
+            else: k_modFi = 1
+        
+        try:
+            # reduced connector stiffness
+            reduced_connector = copy.deepcopy(section.connector_type)
+            reduced_connector.K_ser = float(reduced_connector.K_ser) * k_modFi
+            
+            # Return remaining section
+            return TCC(section.concrete_type, section.rebar_type, section.wood_type, 
+                       reduced_connector, section.s, section.a_ribs, section.h_c, 
+                       h_w_red, b_w_red, section.d, section.l0, section.xi, section.phi_c)
+        
+        except Exception as e:
+            # gamma calculation crashes as section becomes to small 
+            return None
+    
+    
+       
 #-----------------------------------------------------------------------------------------------------------------------
 #-----------------------------------------------------------------------------------------------------------------------
 class MatLayer:  # create a material layer
@@ -1399,6 +1883,15 @@ class MatLayer:  # create a material layer
         cursor.execute(inquiry)
         result = cursor.fetchall()
         h_fix, e, density, weight, self.GWP, self.lifespan = result[0]
+        # UBP and PrE (Graue Energie) per kg from KBOB V9.0, columns exist since database_261129.db;
+        # older databases give None (values not available)
+        columns = [row[1] for row in cursor.execute("PRAGMA table_info(floor_struc_prop)")]
+        self.UBP, self.graue_energie = None, None
+        if "UBP [float, UBP/kg]" in columns and "PrE [float, kWh/kg]" in columns:
+            cursor.execute("""SELECT "UBP [float, UBP/kg]", "PrE [float, kWh/kg]" FROM floor_struc_prop
+             WHERE "name[string]"=""" + mat_name)
+            self.UBP, self.graue_energie = cursor.fetchall()[0]
+        connection.close()
         if h_input is False:
             self.h_Fi = h_fix
         else:
@@ -1417,6 +1910,11 @@ class MatLayer:  # create a material layer
         self.gk = self.weight * self.h_Fi  # weight per area in N/m^2
         self.co2_Fi = self.density * self.h_Fi * self.GWP  # CO2-eq per area in kg-C02/m^2
         self.co2_a_Fi = self.density * self.h_Fi * self.GWP * (60/self.lifespan)/60 # CO2-eq per area in kg-C02/m^2*a
+        mass = self.density * self.h_Fi  # mass per area in kg/m^2
+        self.ubp_Fi = None if self.UBP is None else mass * self.UBP  # UBP per area in UBP/m^2
+        self.ubp_a_Fi = None if self.UBP is None else self.ubp_Fi / self.lifespan  # UBP/m^2*a
+        self.pre_Fi = None if self.graue_energie is None else mass * self.graue_energie  # PrE per area in kWh/m^2
+        self.pre_a_Fi = None if self.graue_energie is None else self.pre_Fi / self.lifespan  # kWh/m^2*a
 
 
 class FloorStruc:  # create a floor structure
@@ -1428,11 +1926,17 @@ class FloorStruc:  # create a floor structure
         self.h_Floor = 0
         self.ei = 0
         self.co2_a_Floor = 0
+        # UBP [UBP/m^2], PrE [kWh/m^2] and per year; None if one layer has no value (database older than 261129)
+        self.ubp_Floor, self.ubp_a_Floor, self.pre_Floor, self.pre_a_Floor = 0, 0, 0, 0
         for mat_name, h_input, roh_input in mat_layers:
             current_layer = MatLayer(mat_name, h_input, roh_input, database_name)
             self.layers.append(current_layer)
             self.co2_Floor += current_layer.co2_Fi
             self.co2_a_Floor += current_layer.co2_a_Fi
+            for attr, value in (("ubp_Floor", current_layer.ubp_Fi), ("ubp_a_Floor", current_layer.ubp_a_Fi),
+                                ("pre_Floor", current_layer.pre_Fi), ("pre_a_Floor", current_layer.pre_a_Fi)):
+                total = getattr(self, attr)
+                setattr(self, attr, None if total is None or value is None else total + value)
             self.gk_area += current_layer.gk
             self.h_Floor += current_layer.h_Fi
             self.ei = max(self.ei, current_layer.ei)
@@ -1526,10 +2030,41 @@ class Slab:
 
         #self.factors = [self.alpha_m, self.alpha_v, self.qs_cl_erf, self.alpha_w, self.kf2, self.alpha_w_f_cd]
 
+class LoadCombinations:
+    def __init__(self, g0k, g1k, g2k, qk=2e3, psi=[0.7, 0.5, 0.3], gamma_g=1.35, gamma_q=1.5):
+        self.g0k = g0k #selfweight of the structural element
+        self.g1k = g1k #dead load of the floor structure
+        self.g2k = g2k #superimposed dead load
+        self.qk = qk #live loads
+        self.psi = psi #psi factors for combination of actions
+        self.gamma_g = gamma_g #partial safety factor for permanent loads
+        self.gamma_q = gamma_q #partial safety factor for variable loads
+        self.gk = g0k + g1k + g2k
+
+    def uls(self):
+        return self.gamma_g * (self.g0k + self.g1k + self.g2k) + self.gamma_q * self.qk
+    
+    def uls_short(self):
+        return self.gamma_q * self.psi[0] * self.qk #short-term combination for short-term effects
+    
+    def uls_per(self):
+        return self.gamma_g * (self.g0k + self.g1k + self.g2k) + self.gamma_q * (1-self.psi[0]) * self.qk #quasi-permanent combination for long-term effects
+    
+    def sls_rare(self):
+        return self.g0k + self.g1k + self.g2k + self.qk
+    
+    def sls_freq(self):
+        return self.g0k + self.g1k + self.g2k + self.psi[1] * self.qk
+    
+    def sls_per(self):
+        return self.g0k + self.g1k + self.g2k + self.psi[2] * self.qk
+
 # DEFINITIONS OF THE 1D AND THE 2D MEMBER FOR ULS AND SLS (ultimate and service)
 class Member1D:
     def __init__(self, section, system, floorstruc, requirements, g2k=0.0, qk=2e3, psi0=0.7, psi1=0.5, psi2=0.3,
-                 fire_b=True, fire_l=False, fire_t=False, fire_r=False):
+                 fire_b=True, fire_l=False, fire_t=False, fire_r=False, fire=None):
+        # fire: optional list [bottom, left, top, right] (1 = exposed); overrides fire_b/l/t/r. Used by opt_tcc
+        # (SDSD_Bieg signature), e.g. TCC ribs [1, 1, 0, 1], TCC flat [1, 0, 0, 0].
         self.section = section
         self.system = system
         self.floorstruc = floorstruc
@@ -1571,6 +2106,12 @@ class Member1D:
             self.fire[2] = 1
         if fire_r is True:
             self.fire[3] = 1
+        if fire is not None:
+            self.fire = list(fire)
+        elif self.section.section_type == "tcc":
+            # TCC: fire sides follow the variant chosen in the template (geometry), see TCC.variant
+            # ribs: bottom + both rib sides [1, 1, 0, 1]; flat: bottom only [1, 0, 0, 0]
+            self.fire = [1, 1, 0, 1] if self.section.variant == "ribs" else [1, 0, 0, 0]
         self.fire_resistance = []
 
         # calculation of deflections uncracked (plus cracked for concrete sections self.section.section_type[0:2] = rc))
@@ -1690,21 +2231,40 @@ class Member1D:
             # SIA262:2025, 4.4.3.2: Begrenzung Durchbiegung auf untren Grenzwert von SIA262:2025, (103) und (104)
             self.w_app_ger = max(self.w_app_ger_104, self.w_app)
 
+        if section_material == "tc":
+            # TCC (taken from SDSD_Bieg): creep is not covered by section.phi (dummy = 1) but by the effective
+            # stiffnesses of the gamma-method, EI_SLS[0] (t=0) and EI_SLS[1] (t=inf).
+            w_q1 = self.system.alpha_w * self.system.l_tot ** 4  # = unit_def * ei1, deflection for q = 1 and EI = 1
+            ei_0, ei_inf = self.section.EI_SLS
+            # LLICHECK (27.11.2026) brittle installations: q_rare as for all other sections here (SIA 260: sproede
+            # Einbauten -> Lastfall selten, l/500). SDSD_Bieg used q_freq for brittle as well (its commented-out
+            # line had q_rare -> probably a copy-paste slip). To compare with SDSD, swap the two lines:
+            q_install = self.q_freq if self.requirements.install == "ductile" else self.q_rare
+            # q_install = self.q_freq  # SDSD_Bieg variant (ductile and brittle)
+            # Einbauten: long-term deflection minus the elastic part of q_per already present at installation
+            self.w_install = w_q1 * (self.q_per / ei_inf - self.q_per / ei_0 + (q_install - self.q_per) / ei_0)
+            # LLICHECK (27.11.2026) Nutzung: variable loads only, psi1*qk = q_freq - gk, same load share as w_use
+            # above (SIA 260 Anhang A, Tabelle 3, Fussnote 3). SDSD_Bieg used (psi1 - psi2)*qk = q_freq - q_per.
+            # To compare with SDSD, swap the two lines:
+            self.w_use = w_q1 * (self.q_freq - self.gk) / ei_0
+            # self.w_use = w_q1 * (self.q_freq - self.q_per) / ei_0  # SDSD_Bieg variant
+            # Aussehen: quasi-permanent load, long-term stiffness
+            self.w_app = w_q1 * self.q_per / ei_inf
 
         # Berechnung GWP total (Sturktur + Bodenaufbau) in kgCO2-eq/m2
         self.co2 = system.l_tot * (self.floorstruc.co2_Floor + self.section.co2)
         self.co2_a = system.l_tot * (self.floorstruc.co2_a_Floor  + self.section.co2/60)
 
-        # calculation first frequency for timber cross sections
+        # calculation first frequency for timber and TCC cross sections
         section_material = self.section.section_type[0:2]
-        if section_material == "wd":
+        if section_material in ("wd", "tc"):
             self.f1 = self.calc_f1()
         else:
             self.f1 = None
 
-        # calculation of further vibration criteria for wooden cross-sections
+        # calculation of further vibration criteria for wooden and TCC cross-sections
         section_material = self.section.section_type[0:2]
-        if section_material == "wd":
+        if section_material in ("wd", "tc"):
             self.ei_l = self.section.ei1 / self.section.b #Umrechnung Steifigkeit in Haupttragrichtung pro 1 m Breite
             self.ei_b = max(self.section.ei_b,
                             self.floorstruc.ei)  # Berücksichtigung n.t. Bodenaufbau gemäss Beispielsammlung HBT)
@@ -1764,10 +2324,79 @@ class Member1D:
         # ist oben Zug -> Widerstand mit ds (vu_n), sonst mit d (vu_p)
         vu_auflager = vu_n if min(alpha_m) < 0 else vu_p
         qu_shear = vu_auflager / (max(alpha_v) * self.system.l_tot)
+        self.qu_bending, self.qu_shear = min(qu_feld, qu_stuetze), qu_shear  #SDSDbieg: diagnostic only (governing mode in calc_qk_zul_gzt), not used yet, no effect on results
         return min(qu_feld, qu_stuetze, qu_shear) #massgebender Tragwiderstand ist das Minimum aus Biegewiderstand im Feld, Biegewiderstand über Stütze und Querkraftwiderstand
 
     def calc_qk_zul_gzt(self, gamma_g=1.35, gamma_q=1.5):
-        self.qk_zul_gzt = (self.qu - gamma_g * self.gk) / gamma_q
+        self.qk_zul_gzt = 0
+        if self.section.section_type == "tcc":
+            def component_qk_zul(qu_0_component, qu_inf_component):
+                if np.isnan(qu_0_component) or np.isnan(qu_inf_component):
+                    return float("nan")
+                if not np.isfinite(qu_0_component) and not np.isfinite(qu_inf_component):
+                    return float("inf")
+                if qu_0_component <= 0 or qu_inf_component <= 0:
+                    return 0.0
+                deg_util_gd_component = 1.25 * self.gk * gamma_g / qu_inf_component
+                deg_util_qd_inf_component = 1.25 * (1 - self.psi[0]) * gamma_q / qu_inf_component
+                deg_util_qd_0_component = self.psi[0] * gamma_q / qu_0_component
+                denominator = deg_util_qd_inf_component + deg_util_qd_0_component
+                if denominator <= 0:
+                    return float("inf")
+                return max((1 - deg_util_gd_component) / denominator, 0.0)
+
+            # Capacity at t=0
+            self.section.mu_max = self.section.Mu[0]
+            self.section.vu_p = self.section.Vu[0]
+            qu_0 = self.calc_qu()  # Entspricht der reinen Tragfähigkeit bei t=0
+            qu_0_bending = getattr(self, "qu_bending", float("nan"))
+            qu_0_shear = getattr(self, "qu_shear", float("nan"))
+            
+            # Capacity at t=inf
+            self.section.mu_max = self.section.Mu[1]
+            self.section.vu_p = self.section.Vu[1]
+            qu_inf = self.calc_qu() # Entspricht der reinen Tragfähigkeit bei t=inf
+            qu_inf_bending = getattr(self, "qu_bending", float("nan"))
+            qu_inf_shear = getattr(self, "qu_shear", float("nan"))
+
+            #Set dummy value again for mu_max and vu_p
+            self.section.mu_max = float("nan")
+            self.section.vu_p = float("nan")
+
+            # Calculate degrees of utilization for permanent loads
+            # Quasi-permanent 125% to cover 3...7years check 
+            deg_util_gd = 1.25 * self.gk * gamma_g / qu_inf 
+            deg_util_qd_inf = 1.25 * (1 - self.psi[0]) * gamma_q / qu_inf # Quasi-permament of variable loads
+            deg_util_qd_0 = self.psi[0] * gamma_q / qu_0 # Short-term of variable loads
+            
+            # Negative values are wanted for optimization 
+            self.qk_zul_gzt = (1 - deg_util_gd) / (deg_util_qd_inf + deg_util_qd_0)
+            self.qk_zul_bending_gzt = component_qk_zul(qu_0_bending, qu_inf_bending)
+            self.qk_zul_shear_gzt = component_qk_zul(qu_0_shear, qu_inf_shear)
+            if self.qk_zul_bending_gzt <= self.qk_zul_shear_gzt:
+                self.uls_governing_mode = "bending"
+            else:
+                self.uls_governing_mode = "shear"
+
+        else:
+            # Standard calc. (Concrete, Wood, etc.)
+            self.qu = self.calc_qu()
+            # not clamped to 0 (as before the TCC transfer): negative values keep the ULS penalty informative
+            self.qk_zul_gzt = (self.qu - gamma_g * self.gk) / gamma_q
+            qu_bending = getattr(self, "qu_bending", float("nan"))
+            qu_shear = getattr(self, "qu_shear", float("nan"))
+            self.qk_zul_bending_gzt = (
+                max((qu_bending - gamma_g * self.gk) / gamma_q, 0)
+                if np.isfinite(qu_bending)
+                else float("inf")
+            )
+            self.qk_zul_shear_gzt = (
+                max((qu_shear - gamma_g * self.gk) / gamma_q, 0)
+                if np.isfinite(qu_shear)
+                else float("inf")
+            )
+
+        return self.qk_zul_gzt
 
     def calc_f1(self):
         # calculates first frequency of system according to HBT, Seite 46
@@ -1833,6 +2462,8 @@ class Member1D:
             fire_resistance = RibbedConcrete.fire_resistance(self.section)
         elif self.section.section_type == "wd_rib":
             fire_resistance = RibWood.fire_resistance(self.section)
+        elif self.section.section_type == "tcc":
+            fire_resistance = TCC.fire_resistance(self)
         else:
             #print("fire resistance for is not defined for that cross-section type.")
             fire_resistance = None

@@ -2,6 +2,7 @@ import sqlite3  # import modul for SQLite
 import struct_analysis  # file with code for structural analysis
 import struct_optimization # file with code for structural optimization
 import struct_optimization_RCrib_cont  # file with code for structural optimization
+import math
 import random
 import numpy as np
 import matplotlib.pyplot as plt
@@ -204,6 +205,89 @@ def get_secondary_selection(cursor, material, mech_prop, basetype, variant):
     return [("'" + str((low if variant == "minmin" else high)[0]) + "'", None)]
 
 
+# TIMBER-CONCRETE COMPOSITE (HBV, class struct_analysis.TCC): fixed geometry of the two options, only h_c and h_w
+# are optimized (opt_tcc). Values from the TCC repo (SDSD_Bieg, final_comparison/comparison_inputs.py:
+# TCC_FLAT_KERVE, TCC_RIBS_DBS). Fire sides follow from the geometry (Member1D: flat [1,0,0,0], ribs [1,1,0,1]).
+#   connector_by_span: [(max. span [m], connector)], first entry with span <= max. span; TCC repo:
+#                      kerve_20 up to 6 m, kerve_30 from 7 m
+TCC_OPTIONS = {
+    "hbv_rec": {"s": 0.50, "a_ribs": 1.00, "b_w": 1.00, "d": 0.0, "h_c": 0.08, "h_w": 0.12, "h_w_max": 1.00,
+                "connector_by_span": [(6.0, "'kerve_20'"), (math.inf, "'kerve_30'")]},
+    "hbv_rib": {"s": 0.06, "a_ribs": 0.625, "b_w": 0.18, "d": 0.02, "h_c": 0.08, "h_w": 0.12, "h_w_max": 1.00,
+                "connector_by_span": [(math.inf, "'DBS_10'")]},
+}
+# steel of the screws (table products, attribute material), all grades incl. products without grade:
+#   kbob: the KBOB product (224, Baustahl), epd: product of the variant (minmin: lowest GWP, maxmax: highest,
+#   mean: mean of all products, all: lowest and highest), see get_screw_steel_selection
+TCC_SCREW_STEEL = "Structural_steel_profile"
+_connector_cache = {}
+
+
+def get_screw_steel_selection(cursor, basetype, variant):
+    # returns [(PRO_ID, mean material or None)] of the screw steel for a variant (mean: PRO_ID None)
+    cursor.execute('SELECT PRO_ID, CAST(Total_GWP AS REAL), MECH_PROP, CAST(DENSITY AS REAL) FROM products '
+                   'WHERE "MATERIAL" LIKE ? AND DENSITY IS NOT NULL' + source_filter(basetype) +
+                   ' ORDER BY CAST(Total_GWP AS REAL), PRO_ID', [TCC_SCREW_STEEL])
+    rows = cursor.fetchall()
+    if not rows:
+        raise ValueError(f"no product found for material {TCC_SCREW_STEEL}, basetype {basetype} (screw steel)")
+    if variant == "kbob":
+        return [(rows[0][0], None)]
+    if variant == "mean":  # density-weighted mean GWP as get_mean_materials, over all grades
+        density = sum(row[3] for row in rows) / len(rows)
+        gwp = sum(row[1] * row[3] for row in rows) / len(rows) / density
+        return [(None, {"n": len(rows), "GWP": gwp, "density": density})]
+    low, high = pick_min_max(rows, get_min_max_ids(cursor, TCC_SCREW_STEEL, basetype), f"{TCC_SCREW_STEEL} (screws)")
+    if variant == "all":
+        return [(low[0], None)] if low[0] == high[0] else [(low[0], None), (high[0], None)]
+    return [((low if variant == "minmin" else high)[0], None)]
+
+
+def tcc_has_screws(crsec_type, database_name):
+    # True if a connector of the option is a screw (steel product matters), False for notches only (kerve)
+    return any(tcc_connector(crsec_type, l_max, database_name).type == "screw"
+               for l_max, _ in TCC_OPTIONS[crsec_type]["connector_by_span"])
+
+
+def tcc_connector(crsec_type, length, database_name, steel=(None, None)):
+    # connector object of a TCC option for a span (read once per database and steel product)
+    # steel: (PRO_ID, mean material) from get_screw_steel_selection; (None, None) -> KBOB steel of table connector_TCC
+    name = next(conn for l_max, conn in TCC_OPTIONS[crsec_type]["connector_by_span"] if length <= l_max)
+    steel_id, steel_mean = steel
+    key = (name, database_name, steel_id, None if steel_mean is None else steel_mean["GWP"])
+    if key not in _connector_cache:
+        connector = struct_analysis.ConnectorTCC(name, database_name, steel_prod_id=steel_id)
+        if steel_mean is not None and connector.type == "screw":  # mean steel: mass with mean density, mean GWP
+            connector.steel_prod_id = f"mean_of_{steel_mean['n']}"
+            connector.steel_mass = math.pi * connector.d ** 2 / 4 * connector.L * steel_mean["density"]  # [kg/pc]
+            connector.GWP = connector.steel_mass * steel_mean["GWP"] / 1e3  # [kg CO2-eq/pc]
+            connector.UBP, connector.graue_energie = math.nan, math.nan  # not averaged (as the other mean materials)
+        _connector_cache[key] = connector
+    return _connector_cache[key]
+
+
+def tcc_section(crsec_type, concrete, rebar, timber, length, database_name, h_c=None, h_w=None, steel=(None, None)):
+    # initial TCC section of an option; l0 is replaced by the span of the member in opt_tcc (m.li_max)
+    p = TCC_OPTIONS[crsec_type]
+    section = struct_analysis.TCC(concrete, rebar, timber, tcc_connector(crsec_type, length, database_name, steel),
+                                  p["s"], p["a_ribs"], p["h_c"] if h_c is None else h_c,
+                                  p["h_w"] if h_w is None else h_w, p["b_w"], p["d"], length)
+    section.h_w_max = p["h_w_max"]
+    section.screw_steel = steel  # kept for tcc_for_span
+    return section
+
+
+def tcc_for_span(crsec_type, section, length, database_name):
+    # same section with the connector of the span (TCC_OPTIONS connector_by_span), same screw steel
+    return tcc_section(crsec_type, section.concrete_type, section.rebar_type, section.wood_type, length,
+                       database_name, section.h_c, section.h_w, section.screw_steel)
+
+
+def get_concrete_classes(cursor, basetype):
+    # strength classes (MECH_PROP as in the database) of ready_mixed_concrete of the data basis, e.g. C25/30
+    return sorted({row[2] for row in get_products_by_gwp(cursor, 'ready_mixed_concrete', None, basetype)})
+
+
 # PLOT DATASETS OF MEMBERS WITH DEFINED CROSS_SECTIONS AND VARIED MATERIALS
 # ----------------------------------------------------------------------------------------------------------------------
 def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requirements, crsec_type, mat_names,
@@ -313,6 +397,31 @@ def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requireme
                 # add section to content-definition of plot-line
                 to_plot.append([section_0, floorstruc, is_mean, variant])
 
+        elif crsec_type in TCC_OPTIONS:
+            # timber-concrete composite (HBV): timber = main material (as wd_rec), every concrete class x the
+            # timber product; concrete, rebar and screw steel product of the same variant (minmin: all lowest GWP, ...)
+            steels = (get_screw_steel_selection(cursor, basetype, variant)
+                      if tcc_has_screws(crsec_type, database_name) else [(None, None)])  # kerve: no steel
+            timber = struct_analysis.Wood(mech_prop, database_name, prod_id=prod_id_str)
+            timber.get_design_values()
+            apply_mean_material(timber, mean)
+            for concrete_class in get_concrete_classes(cursor, basetype):
+                for conc_prod_id, conc_mean in get_secondary_selection(cursor, 'ready_mixed_concrete',
+                                                                       concrete_class, basetype, variant):
+                    concrete = struct_analysis.ReadyMixedConcrete(f"'{concrete_class}'", database_name,
+                                                                  prod_id=conc_prod_id)
+                    concrete.get_design_values()
+                    apply_mean_material(concrete, conc_mean)
+                    for rebar_prod_id, rebar_mean in get_secondary_selection(cursor, 'Steel_reinforcing_bar',
+                                                                             'B500B', basetype, variant):
+                        rebar = struct_analysis.SteelReinforcingBar("'B500B'", database_name, prod_id=rebar_prod_id)
+                        apply_mean_material(rebar, rebar_mean)
+                        for steel in steels:
+                            # connector of the shortest span; replaced per span in the optimization loop (tcc_for_span)
+                            section_0 = tcc_section(crsec_type, concrete, rebar, timber, lengths[0], database_name,
+                                                    steel=steel)
+                            to_plot.append([section_0, floorstruc, is_mean, variant])
+
         else:
             print("cross-section type is not defined inside function plot_dataset()")
 
@@ -344,6 +453,8 @@ def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requireme
                             print("System unknown; Simple Beam used")
                             sys = struct_analysis.BeamSimpleSup(length)
                         section0 = i[0]
+                        if crsec_type in TCC_OPTIONS:  # connector depends on the span (TCC_OPTIONS connector_by_span)
+                            section0 = tcc_for_span(crsec_type, section0, length, database_name)
                         floorstruc = i[1]
                         member0 = struct_analysis.Member1D(section0, sys, floorstruc, requirements, g2k, qk)
 
@@ -381,6 +492,8 @@ def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requireme
                         material_lg = i[0].wood_type.mech_prop
                     elif i[0].section_type == "wd_rib":
                         material_lg = i[0].wood_type_1.mech_prop
+                    elif i[0].section_type == "tcc":
+                        material_lg = i[0].wood_type.mech_prop + " + " + i[0].concrete_type.mech_prop
                     else:
                         material_lg = "error: section material is not defined"
                     legend.append([i[0].section_type, material_lg, criterion, optimum, floorstruc.name, fixed_params.get("t3"), basetype])
@@ -600,6 +713,21 @@ def plot_section(section):
               f'UBP = {section.ubp:.0f} UBP/m^2 \n'
               f'GE = {section.graue_energie:.0f} kWh/m^2')
 
+    elif section.section_type == "tcc":  # Holz-Beton-Verbund (timber-concrete composite), ribs or flat slab
+        fig, ax, offset = plot_tcc_with_dimensions(section.a_ribs, section.b_w, section.h_w, section.d, section.h_c,
+                                                   section.b_ceff, section.connector_type.name)
+        variant = section.variant
+        legend = (f'TCC {variant}, connector: {section.connector_type.name} @ s = {section.s:.3f} m \n'
+                  f'{section.concrete_type.mech_prop}, prod_ID:{section.concrete_type.prod_id} \n'
+                  f'{section.wood_type.mech_prop}, prod_ID:{section.wood_type.prod_id} \n'
+                  f'{section.rebar_type.mech_prop}, mesh Ø{1000 * section.rebar_d:.0f} @ {1000 * section.rebar_s:.0f} mm \n'
+                  f'h, h_c, d, h_w = {section.h:.3f}, {section.h_c:.3f}, {section.d:.3f}, {section.h_w:.3f} m \n'
+                  f'a_ribs, b_w, b_ceff = {section.a_ribs:.2f}, {section.b_w:.2f}, {section.b_ceff:.2f} m \n'
+                  f'gamma_ULS t0/tinf = {section.gamma_ULS[0]:.2f} / {section.gamma_ULS[1]:.2f} \n'
+                  f'GWP = {section.co2:.0f} kg/m^2 \n'
+                  f'UBP = {section.ubp:.0f} UBP/m^2 \n'
+                  f'GE = {section.graue_energie:.0f} kWh/m^2')
+
     else:
         print("no plot for specified section_type defined yet")
         fig, ax = plt.subplots()
@@ -722,6 +850,67 @@ def plot_wd_rib_with_dimensions(bw, h, b, t2, t3, color='black', hatch='--', off
     ax.set_ylim(0, h+t2+t3 + 4 * offset)
 
     return fig, ax, offset
+
+def plot_tcc_with_dimensions(a_ribs, b_w, h_w, d, h_c, b_ceff=None, connector_name="", offset=0.1):
+    # TCC cross-section over two rib spacings (as plot_rib_with_dimensions): timber ribs (or a continuous timber
+    # layer if b_w >= a_ribs), formwork d, concrete layer h_c with central mesh, connectors and effective width b_ceff
+    fig, ax = plt.subplots()
+    flat = b_w >= a_ribs
+    width = 2 * a_ribs
+    y_formwork = offset + h_w
+    y_concrete = y_formwork + d
+    rib_x = [offset + a_ribs / 2, offset + 3 * a_ribs / 2]  # rib axes
+
+    # timber
+    if flat:
+        ax.add_patch(patches.Rectangle((offset, offset), width, h_w, linewidth=1, edgecolor='saddlebrown',
+                                       facecolor='burlywood', hatch='--'))
+    else:
+        for x in rib_x:
+            ax.add_patch(patches.Rectangle((x - b_w / 2, offset), b_w, h_w, linewidth=1, edgecolor='saddlebrown',
+                                           facecolor='burlywood', hatch='--'))
+    # formwork (Schalung), only if present
+    if d > 0:
+        ax.add_patch(patches.Rectangle((offset, y_formwork), width, d, linewidth=1, edgecolor='saddlebrown',
+                                       facecolor='wheat'))
+    # concrete layer and central reinforcement mesh (at h_c/2, see TCC.calc_mu)
+    ax.add_patch(patches.Rectangle((offset, y_concrete), width, h_c, linewidth=1, edgecolor='green',
+                                   facecolor='none', hatch='x'))
+    ax.plot([offset + 0.02, offset + width - 0.02], [y_concrete + h_c / 2] * 2, color='blue', linewidth=1)
+    # connectors on the rib axes (or at a_ribs spacing for the flat slab)
+    conn_x = rib_x if not flat else [offset + a_ribs / 2 + i * a_ribs for i in range(2)]
+    for x in conn_x:
+        if connector_name.startswith("kerve"):  # notch: concrete cam cut into the timber
+            ax.add_patch(patches.Rectangle((x - 0.04, y_formwork - 0.025), 0.08, 0.025 + d, linewidth=0.8,
+                                           edgecolor='green', facecolor='lightgrey'))
+        else:  # screw: from inside the timber up into the concrete
+            ax.plot([x, x], [y_formwork - min(0.6 * h_w, 0.10), y_concrete + 0.6 * h_c], color='black', linewidth=2)
+
+    # effective width of the concrete layer per rib
+    if b_ceff is not None and not flat:
+        y_b = y_concrete + h_c + 0.03
+        ax.annotate('', xy=(rib_x[0] - b_ceff / 2, y_b), xytext=(rib_x[0] + b_ceff / 2, y_b),
+                    arrowprops=dict(arrowstyle='<->', color='grey'))
+        ax.text(rib_x[0], y_b + 0.01, f'b_ceff = {b_ceff:.2f} m', ha='center', va='bottom', fontsize=8, color='grey')
+
+    # dimensions
+    x_dim = offset + width + 0.05
+    for y0, h, label in [(offset, h_w, 'h_w'), (y_formwork, d, 'd'), (y_concrete, h_c, 'h_c')]:
+        if h > 0:
+            ax.annotate('', xy=(x_dim, y0), xytext=(x_dim, y0 + h), arrowprops=dict(arrowstyle='<->', linewidth=0.7))
+            ax.text(x_dim + 0.02, y0 + h / 2, f'{label} = {h:.3f} m', va='center', fontsize=8)
+    if not flat:
+        ax.text(rib_x[0], offset - 0.03, f'b_w = {b_w:.2f} m', ha='center', va='top', fontsize=8)
+        ax.annotate('', xy=(rib_x[0], offset - 0.09), xytext=(rib_x[1], offset - 0.09),
+                    arrowprops=dict(arrowstyle='<->', linewidth=0.7))
+        ax.text(offset + a_ribs, offset - 0.10, f'a_ribs = {a_ribs:.2f} m', ha='center', va='top', fontsize=8)
+
+    ax.axis('off')
+    ax.set_aspect('equal')
+    ax.set_xlim(0, width + 6 * offset)
+    ax.set_ylim(offset - 0.2, y_concrete + h_c + 4 * offset)
+    return fig, ax, offset
+
 
 def plot_rebars_long(ax, section, offset, color='blue'):
     # get rebar positions

@@ -32,6 +32,8 @@ DEFAULTS = {
     "g2k": 0.75e3,              # n.t. Einbauten [N/m2]
     "qk": 2e3,                  # Nutzlast [N/m2]
     "use": "Wohnen",            # building use (Nutzung), only a label in the results; qk must fit it
+    "sound": "min",             # sound insulation requirement, only a label in the results ("min": Mindestanforderungen,
+                                # "ext": erhoehte Anforderungen); the floor must fit it, see 261112_floors.py
     "min_max_only": True,       # True: per strength class 2 sections: "minmin" (lowest GWP concrete with MIN_MAX = 1
                                 # + lowest GWP rebar) and "maxmax" (highest + highest); a class with only 1 product
                                 # has no minmin / maxmax (only mean). False: every concrete x every rebar
@@ -62,6 +64,7 @@ RUNS = [
 
 # IMPORT
 import struct_analysis  # file with code for structural analysis
+import deckenrechner_columns  # columns of the Deckenrechner database (first columns of the Members file)
 import opt_and_plot  # file with the shared product selection
 import plot_datasets_2D  # file with code for optimization and plotting results in a standardized way
 import pandas as pd
@@ -69,7 +72,6 @@ import sqlite3
 import os
 import time
 import traceback
-import numbers
 from datetime import datetime
 from openpyxl.styles import PatternFill
 
@@ -106,6 +108,7 @@ BASETYPES = ["epd", "kbob"]
 ALGS = ["TPE", "basinhoppin"]
 CRITERIA = ["ULS", "SLS1", "SLS2", "FIRE", "ENV"]
 OPTIMA = ["GWP", "h"]
+SOUNDS = ["min", "ext"]
 ALLOWED_KEYS = set(DEFAULTS) | {"floor", "label"}
 
 
@@ -142,6 +145,8 @@ def check_run(entry, run):
         err.append(f"min_max_only must be True or False, got {run['min_max_only']!r}")
     if not isinstance(run["mean_gwp"], bool):
         err.append(f"mean_gwp must be True or False, got {run['mean_gwp']!r}")
+    if run["sound"] not in SOUNDS:
+        err.append(f"sound must be one of {SOUNDS}, got {run['sound']!r}")
     if not (isinstance(run["use"], str) and run["use"]):
         err.append(f"use must be a non-empty text, got {run['use']!r}")
     for key in ("g2k", "qk"):
@@ -210,7 +215,7 @@ def prepare_runs(runs):
             continue
         run["nr"] = i
         # default label: main keys + every other setting that differs from DEFAULTS
-        extra = [f"{k}={entry[k]}" for k in ("alg", "max_iter", "lengths", "criteria", "optima", "g2k", "qk", "use", "min_max_only",
+        extra = [f"{k}={entry[k]}" for k in ("alg", "max_iter", "lengths", "criteria", "optima", "g2k", "qk", "use", "sound", "min_max_only",
                                   "mean_gwp")
                  if k in entry and entry[k] != DEFAULTS[k]]
         run.setdefault("label", ", ".join([run["support"], run["floor"], run["basetype"]] + extra))
@@ -237,7 +242,7 @@ def prepare_runs(runs):
 
 def runs_table(batch):
     cols = ["nr", "label", "support", "floor", "basetype", "alg", "max_iter", "lengths", "criteria",
-            "optima", "g2k", "qk", "use", "min_max_only", "mean_gwp"]
+            "optima", "g2k", "qk", "use", "sound", "min_max_only", "mean_gwp"]
     return pd.DataFrame([{c: (str(r[c]) if isinstance(r[c], list) else r[c]) for c in cols} for r in batch])
 
 
@@ -265,8 +270,12 @@ def material_columns(role, mat):
 GREEN, YELLOW, RED = "C6EFCE", "FFEB9C", "FFC7CE"
 BLOCK_COLORS = {"data source": GREEN, "design configuration": GREEN, "material selection": GREEN,
                 "structural results": YELLOW, "co2 structure": YELLOW, "final indicators": YELLOW}
-KEY_COLUMNS = ["MEd_n [kNm]", "MEd_p [kNm]", "VEd [kN]", "co2_struct [kgCO2eq/m2]"]
+KEY_COLUMNS = ["MEd_n [kNm]", "MEd_p [kNm]", "VEd [kN]", "co2_struct [kgCO2eq/m2]", "co2 Struktur [kgCO2eq/m2]"]
 COLUMN_BLOCK = {}  # column name -> block, filled by member_row
+
+
+def plot_label(run):
+    return f"2D_{run['support']}_{CRSEC_TYPE}_{run['floor']}_{run['basetype']}"
 
 
 def member_row(entry, run, k):
@@ -285,7 +294,7 @@ def member_row(entry, run, k):
                            "optimum": entry["optimum"], "variant": entry["variant"]},
         "data source": {"basetype": run["basetype"], "use": run["use"]},
         "design configuration": {
-            "plot_label": f"2D_{run['support']}_{CRSEC_TYPE}_{run['floor']}_{run['basetype']}",
+            "plot_label": plot_label(run),
             "label": run["label"], "run_nr": run["nr"], "dataset": entry["dataset"],
             "crsec_type": CRSEC_TYPE, "support": run["support"], "alg": run["alg"],
             "g2k [kN/m2]": run["g2k"] / 1e3, "qk [kN/m2]": run["qk"] / 1e3, "feasible": not entry["failed_checks"],
@@ -321,16 +330,21 @@ def member_row(entry, run, k):
     return row
 
 
-def write_sheet(writer, name, df):
-    # writes one result sheet: colored headers per block, frozen header row and member_id, readable widths
+def write_sheet(writer, name, df, colors=None):
+    # writes one result sheet: colored headers (colors {column: color} or per block), frozen header row and first
+    # column, filter on every column, readable widths
     df.to_excel(writer, sheet_name=name, index=False)
     ws = writer.sheets[name]
     for cell in ws[1]:
-        color = RED if cell.value in KEY_COLUMNS else BLOCK_COLORS.get(COLUMN_BLOCK.get(cell.value))
+        if colors is not None:
+            color = colors.get(cell.value)
+        else:
+            color = RED if cell.value in KEY_COLUMNS else BLOCK_COLORS.get(COLUMN_BLOCK.get(cell.value))
         if color:
             cell.fill = PatternFill("solid", fgColor=color)
         ws.column_dimensions[cell.column_letter].width = max(10, len(str(cell.value)) + 2)
     ws.freeze_panes = "B2"
+    ws.auto_filter.ref = ws.dimensions  # filter buttons on every column (like the Deckenrechner database)
 
 
 def all_columns(sheet_rows):
@@ -341,12 +355,14 @@ def all_columns(sheet_rows):
     return columns
 
 
-def write_excel(path, sheets, df_runs):
+def write_excel(path, sheets, df_runs, colors=None):
     # one sheet per run ({sheet name: rows}), last sheet "runs"; a run without rows (failed) has no sheet
+    # colors: optional {sheet name: {column: color}}, otherwise the colors of the column blocks
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for name, sheet_rows in sheets.items():
             if sheet_rows:
-                write_sheet(writer, name, pd.DataFrame(sheet_rows, columns=all_columns(sheet_rows)))
+                write_sheet(writer, name, pd.DataFrame(sheet_rows, columns=all_columns(sheet_rows)),
+                            None if colors is None else colors[name])
         df_runs.to_excel(writer, sheet_name="runs", index=False)
     print(f"Results saved: {path}")
 
@@ -355,66 +371,27 @@ def write_excel(path, sheets, df_runs):
 # MEMBERS FILE: per span, criterion, optimum and material variant (see min_max_only) the best feasible member
 # best: optimum "GWP" -> lowest co2_struct, optimum "h" -> lowest h_struct; the other value decides a tie
 SORT_KEYS = {"GWP": ("co2_struct [kgCO2eq/m2]", "h_struct [m]"), "h": ("h_struct [m]", "co2_struct [kgCO2eq/m2]")}
-NO_SECTION = "no feasible section"
-COLUMN_BLOCK.update({"candidates (feasible/all)": "identification", "note": "identification"})
-# names of list entries in the member attributes (instead of the index), e.g. "fire_bottom" instead of "fire[0]"
-# fire: exposed sides of the member (0: no fire, 1: fire), see struct_analysis.Member2D
-LIST_LABELS = {"fire": ("bottom", "left", "top", "right")}
-
-
-def member_attributes(obj, path="", out=None):
-    # every attribute of a member (same content and order as the old Members_2D_*.xlsx files), the path is the
-    # column name, e.g. "section.concrete_type.fck", "section.bw[0][0]"; an object gets its class name as value
-    if out is None:
-        out = {}
-    if obj is None or isinstance(obj, (numbers.Number, str)):
-        out[path] = obj
-    elif isinstance(obj, (list, tuple)):
-        labels = LIST_LABELS.get(path)
-        for idx, item in enumerate(obj):
-            name = f"{path}_{labels[idx]}" if labels and len(labels) == len(obj) else f"{path}[{idx}]"
-            member_attributes(item, name, out)
-    elif hasattr(obj, "__dict__"):
-        if path:
-            out[path] = type(obj).__name__
-        for attr, value in vars(obj).items():
-            member_attributes(value, f"{path}.{attr}" if path else attr, out)
-    else:
-        out[path] = str(obj)
-    return out
-
-
-def with_identification(row, candidates, note):
-    # inserts the columns "candidates (feasible/all)" and "note" after "variant"
-    out = {}
-    for key, value in row.items():
-        out[key] = value
-        if key == "variant":
-            out.update({"candidates (feasible/all)": candidates, "note": note})
-    return out
+# Members file columns: only the columns of the Deckenrechner database sheet of the section type (exact names and
+# order and header colors, see deckenrechner_columns.py)
 
 
 def best_rows(run, run_rows):
-    # one row per span, criterion, optimum and variant: the best feasible member with all its attributes, or a row
-    # with the note "no feasible section" if no member of that variant passed all checks
+    # one row per span, criterion, optimum and variant: the best feasible member, or a row with only the inputs
+    # (empty results) if no member of that variant passed all checks
     variants = [v for v in opt_and_plot.VARIANTS if any(row["variant"] == v for row, _ in run_rows)]
     out = []
     for criterion in run["criteria"]:
         for optimum in run["optima"]:
             for length in run["lengths"]:
                 for variant in variants:
-                    candidates = [(row, entry) for row, entry in run_rows
-                                  if (row["criterion"], row["optimum"], row["l_tot [m]"], row["variant"])
-                                  == (criterion, optimum, length, variant)]
-                    feasible = [(row, entry) for row, entry in candidates if row["feasible"]]
-                    count = f"{len(feasible)}/{len(candidates)}"
-                    if feasible:
-                        row, entry = min(feasible, key=lambda m: tuple(m[0][k] for k in SORT_KEYS[optimum]))
-                        out.append({**with_identification(row, count, ""), **member_attributes(entry["member"])})
-                    else:
-                        out.append(with_identification(
-                            {"member_id": None, "criterion": criterion, "optimum": optimum, "variant": variant},
-                            count, NO_SECTION) | {"run_nr": run["nr"], "feasible": False, "l_tot [m]": length})
+                    feasible = [(row, entry) for row, entry in run_rows
+                                if (row["criterion"], row["optimum"], row["l_tot [m]"], row["variant"])
+                                == (criterion, optimum, length, variant) and row["feasible"]]
+                    row, entry = (min(feasible, key=lambda m: tuple(m[0][k] for k in SORT_KEYS[optimum]))
+                                  if feasible else ({}, None))
+                    out.append(deckenrechner_columns.deckenrechner_row(
+                        run, criterion, variant, length, entry, CRSEC_TYPE, run["support"], plot_label(run),
+                        is_2d=True, member_id=row.get("member_id")))
     return out
 
 
@@ -475,7 +452,8 @@ run_rows = {run["nr"]: [(row, entry) for row, entry in rows if row["run_nr"] == 
 # Members file: best member per span and variant
 write_excel(os.path.join(results_folder, f"{timestamp}_Members_2D.xlsx"),
             {f"{run['nr']:02d}": best_rows(run, run_rows[run["nr"]]) if run_rows[run["nr"]] else []
-             for run in batch}, df_runs)
+             for run in batch}, df_runs,
+            {f"{run['nr']:02d}": deckenrechner_columns.header_colors("rc_rec_2D") for run in batch})
 # batch file (optional): every optimized member
 if SAVE_BATCH:
     write_excel(os.path.join(results_folder, f"{timestamp}_batch_2D.xlsx"),

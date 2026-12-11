@@ -1,6 +1,6 @@
 from scipy.optimize import direct
 import struct_analysis
-from scipy.optimize import basinhopping, Bounds  # import Minimierungsfunktion aus dem SyiPy-Paket
+from scipy.optimize import basinhopping, Bounds, OptimizeResult  # import Minimierungsfunktion aus dem SyiPy-Paket
 from scipy.optimize import minimize  # import Minimierungsfunktion aus dem SyiPy-Paket
 import numpy as np
 import optuna
@@ -28,6 +28,30 @@ def h_start(h0, bnd, step=0.01):
     # low + k * step of trial.suggest_float (enqueued values are not limited to the bounds by optuna)
     n_steps = math.floor((bnd[1] - bnd[0]) / step + 1e-9)
     return bnd[0] + min(max(round((h0 - bnd[0]) / step), 0), n_steps) * step
+
+
+# SLS2 (vibration) penalty, taken from SDSD_Bieg together with opt_tcc (currently only used by tcc_rqs)
+SLS2_FREQUENCY_PENALTY_WEIGHT = 25.0
+SLS2_ACCELERATION_PENALTY_WEIGHT = 1e2
+SLS2_WALKING_DEFLECTION_PENALTY_WEIGHT = 1e5
+SLS2_VELOCITY_PENALTY_WEIGHT = 1e3
+
+def calc_sls2_penalty(member):
+    pen_f = member.requirements.f1 - member.f1
+    pen_a = member.a_ed - member.requirements.a_cd
+    pen_w = member.wf_ed - member.requirements.w_f_cdr1 * member.r1
+    pen_v = member.ve_ed - member.ve_cd
+    # f1 >= f1_required OR a_ed <= a_cd is sufficient -> the smaller of both penalties counts
+    resonance_penalty = min(
+        SLS2_FREQUENCY_PENALTY_WEIGHT * pen_f,
+        SLS2_ACCELERATION_PENALTY_WEIGHT * pen_a,
+    )
+    return max(
+        resonance_penalty,
+        SLS2_WALKING_DEFLECTION_PENALTY_WEIGHT * pen_w,
+        SLS2_VELOCITY_PENALTY_WEIGHT * pen_v,
+        0.0,
+    )
 
 
 class RandomDisplacementBounds(object):
@@ -955,7 +979,7 @@ def failed_checks(member):
     if max(d1, d2, d3) > 0:
         failed.append("SLS1")
 
-    if section_type in ("wd_rec", "wd_rib"):
+    if section_type in ("wd_rec", "wd_rib", "tcc"):
         pen_a = member.a_ed - member.requirements.a_cd
         pen_w = member.wf_ed - member.requirements.w_f_cdr1 * member.r1
         pen_v = member.ve_ed - member.ve_cd
@@ -976,6 +1000,207 @@ def failed_checks(member):
         if section.b_w < rib_b_w_required(section.c_nom, di_x_w, n_x_w, section.bw_bg_r[0], n_lagen):
             failed.append("b_w")
     return failed
+
+#-----------------------------------------------------------------------------------------------------------------------
+
+def tcc_feasible_start(var0, bounds, make_member):
+    lower = np.array([bound[0] for bound in bounds], dtype=float)
+    upper = np.array([bound[1] for bound in bounds], dtype=float)
+    base = np.clip(np.asarray(var0, dtype=float), lower, upper)
+    span = make_member(base).system.l_tot
+
+    hc_candidates = [
+        base[0], lower[0], 0.10, 0.12, 0.15, 0.18, 0.24, upper[0],
+    ]
+    hw_candidates = [
+        base[1], lower[1],
+        0.03 * span, 0.04 * span, 0.05 * span, 0.06 * span,
+        0.07 * span, 0.08 * span, 0.10 * span, upper[1],
+    ]
+
+    best_feasible = None
+    best_fallback = (float("-inf"), base)
+    seen = set()
+    for h_c in hc_candidates:
+        for h_w in hw_candidates:
+            point = np.clip(np.array([h_c, h_w], dtype=float), lower, upper)
+            key = tuple(np.round(point, 8))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                member = make_member(point)
+                member.calc_qk_zul_gzt()
+            except Exception:
+                continue
+            qk_zul = getattr(member, "qk_zul_gzt", float("-inf"))
+            if qk_zul > best_fallback[0]:
+                best_fallback = (qk_zul, point)
+            if qk_zul + 1e-6 >= member.qk:
+                candidate = (member.section.co2, point)
+                if best_feasible is None or candidate[0] < best_feasible[0]:
+                    best_feasible = candidate
+
+    return best_feasible[1] if best_feasible is not None else best_fallback[1]
+
+
+def best_tcc_basinhopping(func, var0, bounds, max_iter, add_arg, is_feasible=None):
+    minimizer_kwargs = {
+        "args": (add_arg,),
+        "bounds": bounds,
+        "method": "Powell",
+        "options": {"maxfev": 250, "xtol": 1e-4, "ftol": 1e-4},
+    }
+    start = np.asarray(var0, dtype=float)
+    best = OptimizeResult(x=start, fun=func(start, add_arg), success=True)
+    bounded_step = RandomDisplacementBounds(
+        np.array([bound[0] for bound in bounds]),
+        np.array([bound[1] for bound in bounds]),
+    )
+    optimized = basinhopping(
+        func,
+        start,
+        niter=max_iter,
+        T=1,
+        minimizer_kwargs=minimizer_kwargs,
+        take_step=bounded_step,
+    )
+    start_feasible = is_feasible(start) if is_feasible is not None else True
+    optimized_feasible = is_feasible(optimized.x) if is_feasible is not None else True
+    if optimized_feasible and (not start_feasible or optimized.fun < best.fun):
+        best = optimized
+    elif not start_feasible and optimized.fun < best.fun:
+        best = optimized
+    return best
+
+
+# Outer function to find optimal TCC cross-section
+def opt_tcc(m, to_opt="GWP", criterion="ULS", max_iter=100, hc_min=0.08, hw_min=0.05):
+    #Initial values for optimization variables
+    hc0 = m.section.h_c
+    hw0 = m.section.h_w
+    var0 = [hc0, hw0]
+    #Bounds for optimization variables
+    bhc = (hc_min, 0.5)  
+    h_w_max = getattr(m.section, "h_w_max", 1.0) or 1.0
+    bhw = (hw_min, h_w_max)
+    bounds = [bhc, bhw]
+    #Definition of fixed values for optimization
+    conc, reb, wood, conn = m.section.concrete_type, m.section.rebar_type, m.section.wood_type, m.section.connector_type
+    s, a_ribs, bw, d, l0 = m.section.s, m.section.a_ribs, m.section.b_w, m.section.d, m.li_max
+    #Extract loads and fire settings to pass to the trail members
+    add_arg = [m.system, conc, reb, wood, conn, s, a_ribs, bw, d, l0, m.floorstruc, m.requirements, to_opt, criterion, m.g2k, m.qk, m.psi[0], m.psi[1], m.psi[2], m.fire, m.section.xi, m.section.phi_c]    # Optimize step definition
+
+    def make_seed_member(point):
+        section = struct_analysis.TCC(
+            conc, reb, wood, conn, s, a_ribs, point[0], point[1], bw, d, l0, m.section.xi, m.section.phi_c
+        )
+        return struct_analysis.Member1D(
+            section,
+            m.system,
+            m.floorstruc,
+            m.requirements,
+            g2k=m.g2k,
+            qk=m.qk,
+            psi0=m.psi[0],
+            psi1=m.psi[1],
+            psi2=m.psi[2],
+            fire=m.fire,
+        )
+
+    if criterion in ("ULS", "ENV"):
+        var0 = tcc_feasible_start(var0, bounds, make_seed_member)
+
+    def is_uls_feasible(point):
+        member = make_seed_member(point)
+        member.calc_qk_zul_gzt()
+        return member.qk_zul_gzt + 1e-6 >= member.qk
+
+    # Keep the feasible raw start as a candidate, as done for PT concrete.
+    opt = best_tcc_basinhopping(
+        tcc_rqs,
+        var0,
+        bounds,
+        max_iter,
+        add_arg,
+        is_feasible=is_uls_feasible if criterion in ("ULS", "ENV") else None,
+    )
+    hc_opt, hw_opt = opt.x
+    optimized_section = struct_analysis.TCC(conc, reb, wood, conn, s, a_ribs, hc_opt, hw_opt, bw, d, l0,
+                                            m.section.xi, m.section.phi_c)
+    optimized_section.h_w_max = h_w_max
+
+    #TCC debugging line
+    #print(f"Optimized TCC section: hc = {hc_opt:.3f} m, hw = {hw_opt:.3f} m, l0 = {l0:.3f} m, GWP = {optimized_section.co2:.2f} kg CO2e, height = {optimized_section.h:.3f} m")
+    return optimized_section
+
+# Inner function for evaluating penalties
+def tcc_rqs(var, add_arg):
+    hc, hw = var
+    # Unpack static arguments
+    system = add_arg[0]
+    co, st, wd, conn = add_arg[1:5]
+    s, a_ribs, bw, d, l0 = add_arg[5:10]
+    floorstruc = add_arg[10]
+    criteria = add_arg[11]
+    to_opt = add_arg[12]
+    criterion = add_arg[13]
+    g2k, qk, psi0, psi1, psi2 = add_arg[14:19]
+    fire = add_arg[19]
+    xi, phi_c = add_arg[20:22]
+    
+    # Create trial section and member (passing the individual load kwargs to __init__)
+    section = struct_analysis.TCC(co, st, wd, conn, s, a_ribs, hc, hw, bw, d, l0, xi, phi_c)
+    member = struct_analysis.Member1D(section, system, floorstruc, criteria, 
+                                      g2k=g2k, qk=qk, psi0=psi0, psi1=psi1, psi2=psi2, 
+                                      fire=fire)
+    
+    # Trigger structural calculations
+    member.calc_qk_zul_gzt()
+    # ULS penalty 
+    penalty1 = max(member.qk - member.qk_zul_gzt, 0) 
+
+    # SLS1 penalty (deflection)
+    d1, d2, d3 = [member.w_install - member.w_install_adm, member.w_use - member.w_use_adm, member.w_app - member.w_app_adm]
+    penalty2 = 1e5 * max(d1, d2, d3, 0) 
+    
+    # SLS2 penalty (vibration)
+    penalty3 = calc_sls2_penalty(member)
+    # Fire resistance penalty
+    member.get_fire_resistance()
+    penalty4 = max(member.requirements.t_fire - member.fire_resistance, 0)
+
+    # Optimization criteria
+    if criterion == "ULS":
+        if to_opt == "GWP":
+            return member.section.co2 * (1 + penalty1)
+        elif to_opt == "h":
+            return member.section.h * (1 + penalty1)
+    elif criterion == "SLS1":
+        if to_opt == "GWP":
+            return member.section.co2 * (1 + penalty2)
+        elif to_opt == "h":
+            return member.section.h * (1 + penalty2)
+    elif criterion == "SLS2":
+        if to_opt == "GWP":
+            return member.section.co2 * (1 + penalty3)
+        elif to_opt == "h":
+            return member.section.h * (1 + penalty3)
+    elif criterion == "FIRE":
+        if to_opt == "GWP":
+            return member.section.co2 * (1 + penalty4)
+        elif to_opt == "h":
+            return member.section.h * (1 + penalty4)
+    elif criterion == "ENV":
+        if to_opt == "GWP":
+            return member.section.co2 * (1 + penalty1 + penalty2 + penalty3 + penalty4)
+        elif to_opt == "h":
+            return member.section.h * (1 + penalty1 + penalty2 + penalty3 + penalty4)
+    else:
+        print("criterion " + criterion + " is not defined")
+        print("criterion has to be 'ULS', 'SLS1', 'SLS2', 'FIRE' or 'ENV'")
+        return 99
+
 
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -1000,6 +1225,10 @@ def get_optimized_section(member, criterion, to_opt, max_iter, alg, fixed_params
         # available to_opt arguments: "GWP", "h"
         # available criterion arguments: "ULS", "SLS1", "SLS2"
         return opt_wd_rib(member, to_opt, criterion, max_iter, **fixed_params)
+    elif member.section.section_type == "tcc":
+        # available to_opt arguments: "GWP", "h"
+        # available criterion arguments: "ULS", "SLS1", "SLS2", "FIRE", "ENV"
+        return opt_tcc(member, to_opt, criterion, max_iter)
     else:
         print("There is no optimization for the section type " + member.section.section_type + " available!")
         return member.section
@@ -1094,6 +1323,25 @@ def get_opt_sec(section, gwp_budget):
         var0 = [h_0, b_0]
         print("wd-rib not yet defined for this plot")
 
+    elif section.section_type == "tcc":
+        var0 = np.array([section.h_c, section.h_w])
+        hc_min, hw_min = 0.08, 0.12
+        bnds = Bounds([hc_min, hw_min], [0.4, 1.0])
+        add_arg = [section.concrete_type, section.rebar_type, section.wood_type, section.connector_type, 
+                   section.s, section.a_ribs, section.b_w, section.d, section.l0, gwp_budget,
+                   section.xi, section.phi_c]
+        take_step = RandomDisplacementBounds(np.array([hc_min, hw_min]), np.array([0.4, 1.0]), stepsize=0.05)
+        
+        # args as tuple (add_arg,) like the other branches; niter default (max_iter was not defined in this function)
+        opt = basinhopping(tcc_crsc, var0, minimizer_kwargs={'args': (add_arg,), 'bounds': bnds}, take_step=take_step)
+        
+        opt_hc, opt_hw = opt.x
+        opt_section = struct_analysis.TCC(section.concrete_type, section.rebar_type, section.wood_type, 
+                                          section.connector_type, section.s, section.a_ribs, 
+                                          opt_hc, opt_hw, section.b_w, section.d, section.l0,
+                                          section.xi, section.phi_c)
+        return opt_section
+
 ## XXXXXXXXXXX neuen Querschnittstyp für optimierung vorbereiten. Für mehrere parameter: basinhopping methode.
 
     else:
@@ -1140,3 +1388,22 @@ def rc_rib_crsc(var, add_arg):
 
 
 
+#inner function for optimizing TCC section in terms of maximal bending moment and within gwp_budget
+def tcc_crsc(var, add_arg):
+    h_c, h_w = var
+    # Unpack static arguments
+    co, st, wd, conn = add_arg[0:4]
+    s, a_ribs, b_w, d, l0, gwp_budget = add_arg[4:10]
+    xi, phi_c = add_arg[10:12]
+    # Generate updated section
+    section_updated = struct_analysis.TCC(co, st, wd, conn, s, a_ribs, h_c, h_w, b_w, d, l0, xi, phi_c)
+    
+    # Calculate penalty if GWP budget is exceeded
+    penalty = 1e6 * max(section_updated.co2 - gwp_budget, 0.0)  # was CO_2 (attribute does not exist)
+
+    # Mu for t=inf conservatively (Mu is a numpy array [t=0, t=inf]; the old isinstance(list) check fell back
+    # to the non-existing attribute Mu_inf)
+    mu_capacity = section_updated.Mu[1]
+    
+    to_minimize = penalty - mu_capacity 
+    return to_minimize
