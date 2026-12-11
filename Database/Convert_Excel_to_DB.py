@@ -4,7 +4,12 @@
 #
 # Aufruf (im Ordner Database/):
 #     python Convert_Excel_to_DB.py <excel.xlsx> <database.db>
-#     z.B. python Convert_Excel_to_DB.py 261127_Datenbankdefinition.xlsx database_261127.db
+#     z.B. python Convert_Excel_to_DB.py 261211_Datenbankdefinition.xlsx database_261211.db
+#
+# Hinweis fuer Anna (LLI 11.12.2026): deine fest eingetragenen Dateinamen aus 261130 sind durch die zwei
+# Aufrufargumente oben ersetzt (Merge-Konflikt). Bisher stand hier:
+#     excel_file = "261130_Datenbankdefinition.xlsx"
+#     conn = sqlite3.connect("database_261130.db")
 #
 # - Eine bestehende Datenbank wird nie ueberschrieben (neues Datum im Namen verwenden).
 # - Gelesen werden die gespeicherten Formelergebnisse. Die Excel muss daher zuletzt in Excel gespeichert

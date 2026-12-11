@@ -87,7 +87,7 @@ import traceback
 from datetime import datetime
 from openpyxl.styles import PatternFill
 
-database_name = "database_261129.db"  # 261127: connector_TCC, creep_coef_tcc (hbv); 261129: UBP / PrE floor build-up
+database_name = "database_261211.db"  # 261127: connector_TCC, creep_coef_tcc (hbv); 261129: UBP / PrE floor build-up; 261211: Anna's corrections (261130) + DBS_7.5 screw pair
 results_folder = "Results"
 
 # define service limit state criteria

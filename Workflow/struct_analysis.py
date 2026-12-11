@@ -182,23 +182,34 @@ class ConnectorTCC:
     # defines properties of connectors for timber-concrete composite slabs
     # Table connector_TCC (sheet in the Datenbankdefinition since 261127): name, type (screw / notch), d, L [m],
     # K_ser [N/m], Cost [CHF/pc], T_construction [h/pc], steel_PRO_ID_kbob (steel product of screws).
-    # Environmental values per connector [kg CO2-eq/pc, UBP/pc, kWh oil-eq/pc] from the steel mass of the screw:
-    #   m = pi*d^2/4 * L * DENSITY (nominal diameter, conservative); notches (kerve) have no steel -> 0.
+    # All values in the table are per ONE screw. Column screw_pair (since 261211): 1 = the connector is a crossed
+    # +-45 deg screw pair -> K_ser, Cost, T_construction and steel mass are doubled here (n_screws = 2); empty = 1 piece.
+    #   e.g. DBS_7.5 (SFS VB-48-7.5x165, ETA-13/0699): K_ser = 240 * l_ef per pair = 2 x 120 * 165 N/mm.
+    # Environmental values per connector [kg CO2-eq/pc, UBP/pc, kWh oil-eq/pc] from the steel mass of the screw(s):
+    #   m = n_screws * pi*d^2/4 * L * DENSITY (nominal diameter, conservative); notches (kerve) have no steel -> 0.
     # steel_prod_id: PRO_ID of the steel product; None -> steel_PRO_ID_kbob from the table (KBOB 06.012).
     # For EPD runs the template passes the steel product of the material variant (minmin / mean / maxmax).
     def __init__(self, mech_prop, database, steel_prod_id=None):
         self.mech_prop = mech_prop
         connection = sqlite3.connect(database)  # SDSD_Bieg used paths.db_path(); this repo passes the file name directly
         cursor = connection.cursor()
-        # get mechanical properties, cost and geometry from database
-        inquiry = ("SELECT name, type, d, L, K_ser, Cost, T_construction, steel_PRO_ID_kbob FROM connector_TCC "
-                   "WHERE name=" + mech_prop)
+        # get mechanical properties, cost and geometry from database (screw_pair only in databases since 261211)
+        columns = [row[1] for row in cursor.execute("PRAGMA table_info(connector_TCC)")]
+        pair_col = ", screw_pair" if "screw_pair" in columns else ", NULL"
+        inquiry = ("SELECT name, type, d, L, K_ser, Cost, T_construction, steel_PRO_ID_kbob" + pair_col +
+                   " FROM connector_TCC WHERE name=" + mech_prop)
         cursor.execute(inquiry)
         result = cursor.fetchall()
         if not result:
             raise ValueError(f"connector {mech_prop} not found in table connector_TCC of {database}")
         (self.name, self.type, self.d, self.L, self.K_ser, self.cost, self.construction_time,
-         steel_kbob) = result[0]
+         steel_kbob, screw_pair) = result[0]
+
+        # screw pair: values of one screw x 2 (stiffness, cost, construction time; steel mass below)
+        self.n_screws = 2 if screw_pair == 1 else 1
+        self.K_ser = self.n_screws * self.K_ser
+        self.cost = self.n_screws * self.cost
+        self.construction_time = self.n_screws * self.construction_time
 
         # steel mass and environmental values per connector
         self.steel_prod_id, self.steel_mass = None, 0.0
@@ -209,7 +220,7 @@ class ConnectorTCC:
                        + str(self.steel_prod_id))
             cursor.execute(inquiry)
             density, gwp, ubp, ge = cursor.fetchall()[0]
-            self.steel_mass = math.pi * self.d ** 2 / 4 * self.L * float(density)  # [kg/pc]
+            self.steel_mass = self.n_screws * math.pi * self.d ** 2 / 4 * self.L * float(density)  # [kg/pc]
             self.GWP = self.steel_mass * float(gwp) / 1e3  # [kg CO2-eq/pc], DB value per tonne
             self.UBP = self.steel_mass * per_kg(ubp)  # [UBP/pc], NaN for EPD rows without UBP
             self.graue_energie = self.steel_mass * per_kg(ge)  # [kWh oil-eq/pc]
@@ -1618,8 +1629,11 @@ class TCC(SupStrucTCC):
         psi_ULS[0, :] = 0
         psi_SLS[0, :] = 0
 
+        # K_u / K_ser: screws 2/3; notches (kerve) K_u = K_ser (Ziff. 10.3.4.2 (1), Gl. (10.12), LLI 11.12.2026)
+        k_u = 2/3 if self.connector_type.type == "screw" else 1.0
+
         # t_0
-        gamma_ULS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * 2/3 * self.l0**2))
+        gamma_ULS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * k_u * self.l0**2))
         gamma_SLS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * self.l0**2))
 
         # Note: there is also an easier verfication process documented in the Lignum Holzbautabellen S.78
@@ -1633,7 +1647,7 @@ class TCC(SupStrucTCC):
         psi_ULS[1, 1] = psi_ULS[1, 2] = 1 # psi t=inf for wood and connector
         # Calculate gamma ULS at t=inf
         E_c_ULSinf = self.concrete_type.Ecm / (1 + psi_ULS[1, 0] * self.phi_c)
-        K_ULSinf = self.connector_type.K_ser * 2/3 / (1 + psi_ULS[1, 2] * self.wood_type.kdef * 2)    # k'_def = 2*k_def -> wood_type.kdef = k_def (Was wood_type.phi before)
+        K_ULSinf = self.connector_type.K_ser * k_u / (1 + psi_ULS[1, 2] * self.wood_type.kdef * 2)    # k'_def = 2*k_def -> wood_type.kdef = k_def (Was wood_type.phi before)
         gamma_ULS[1] = 1 / (1 + np.pi**2 * E_c_ULSinf * self.A_c * self.s / (K_ULSinf * self.l0**2)) # gamma ULS at t=inf
 
         # SLS
@@ -1845,8 +1859,8 @@ class TCC(SupStrucTCC):
 
         # Reduce the connector stiffness if screws are used as connectors
         k_modFi = 1 # Modification factor for connector stiffness according to Lignum 3.1, Table 46-1
-        # DB names are "kerve_20", "kerve_30" (notches) vs. "DBS_6" ... "DBS_12" (screws) -> only screws are reduced
-        if not section.connector_type.name.startswith("kerve"):
+        # only screws are reduced (column type in connector_TCC: screw / notch), independent of the connector name
+        if section.connector_type.type == "screw":
             a = (section.b_w - 0.03)/2 # original lateral timber cover acc. to Lignum 3.1 A46-1 (charring is included via t), assume connectors use 3cm of timber width
             a_mm = a * 1000 # convert to mm to correctly use the formula from Lignum 3.1, Table 46-1
             if a_mm<=0.6*t: k_modFi = 0.0001 #prevent division by zero 

@@ -210,11 +210,13 @@ def get_secondary_selection(cursor, material, mech_prop, basetype, variant):
 # TCC_FLAT_KERVE, TCC_RIBS_DBS). Fire sides follow from the geometry (Member1D: flat [1,0,0,0], ribs [1,1,0,1]).
 #   connector_by_span: [(max. span [m], connector)], first entry with span <= max. span; TCC repo:
 #                      kerve_20 up to 6 m, kerve_30 from 7 m
+#   hbv_rib (11.12.2026): DBS_7.5 = SFS VB-48-7.5x165 crossed screw pair (ETA-13/0699) instead of DBS_10 of the TCC
+#                         repo; s = 0.08 m = min. spacing a1 parallel to grain (ETA-13/0699, Tab. A.2.1), was 0.06 m
 TCC_OPTIONS = {
     "hbv_rec": {"s": 0.50, "a_ribs": 1.00, "b_w": 1.00, "d": 0.0, "h_c": 0.08, "h_w": 0.12, "h_w_max": 1.00,
                 "connector_by_span": [(6.0, "'kerve_20'"), (math.inf, "'kerve_30'")]},
-    "hbv_rib": {"s": 0.06, "a_ribs": 0.625, "b_w": 0.18, "d": 0.02, "h_c": 0.08, "h_w": 0.12, "h_w_max": 1.00,
-                "connector_by_span": [(math.inf, "'DBS_10'")]},
+    "hbv_rib": {"s": 0.08, "a_ribs": 0.625, "b_w": 0.18, "d": 0.02, "h_c": 0.08, "h_w": 0.12, "h_w_max": 1.00,
+                "connector_by_span": [(math.inf, "'DBS_7.5'")]},
 }
 # steel of the screws (table products, attribute material), all grades incl. products without grade:
 #   kbob: the KBOB product (224, Baustahl), epd: product of the variant (minmin: lowest GWP, maxmax: highest,
@@ -259,7 +261,8 @@ def tcc_connector(crsec_type, length, database_name, steel=(None, None)):
         connector = struct_analysis.ConnectorTCC(name, database_name, steel_prod_id=steel_id)
         if steel_mean is not None and connector.type == "screw":  # mean steel: mass with mean density, mean GWP
             connector.steel_prod_id = f"mean_of_{steel_mean['n']}"
-            connector.steel_mass = math.pi * connector.d ** 2 / 4 * connector.L * steel_mean["density"]  # [kg/pc]
+            connector.steel_mass = (connector.n_screws * math.pi * connector.d ** 2 / 4 * connector.L
+                                    * steel_mean["density"])  # [kg/pc], n_screws = 2 for a screw pair
             connector.GWP = connector.steel_mass * steel_mean["GWP"] / 1e3  # [kg CO2-eq/pc]
             connector.UBP, connector.graue_energie = math.nan, math.nan  # not averaged (as the other mean materials)
         _connector_cache[key] = connector
