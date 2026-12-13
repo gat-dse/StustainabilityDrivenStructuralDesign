@@ -4,7 +4,7 @@
 #
 # Aufruf (im Ordner Database/):
 #     python Convert_Excel_to_DB.py <excel.xlsx> <database.db>
-#     z.B. python Convert_Excel_to_DB.py 261211_Datenbankdefinition.xlsx database_261211.db
+#     z.B. python Convert_Excel_to_DB.py 261212_Datenbankdefinition.xlsx database_261212.db
 #
 # Hinweis fuer Anna (LLI 11.12.2026): deine fest eingetragenen Dateinamen aus 261130 sind durch die zwei
 # Aufrufargumente oben ersetzt (Merge-Konflikt). Bisher stand hier:

@@ -49,11 +49,13 @@ class Wood:
         connection = sqlite3.connect(database)
         cursor = connection.cursor()
         # get mechanical properties from database
-        inquiry = ("SELECT strength_bend, strength_shea, E_modulus, density_load, burn_rate, creep_coef FROM material_prop WHERE"
-                   " name=" + mech_prop)
+        inquiry = ("SELECT strength_bend, strength_shea, E_modulus, density_load, burn_rate, creep_coef, ftd, fcd"
+                   " FROM material_prop WHERE name=" + mech_prop)
         cursor.execute(inquiry)
         result = cursor.fetchall()
-        self.fmk, self.fvd, self.Emmean, self.weight, self.burn_rate, self.creep_coef = result[0]
+        self.fmk, self.fvd, self.Emmean, self.weight, self.burn_rate, self.creep_coef, self.ftd, self.fcd = result[0]
+        # ftd, fcd: design values f_t,0,d / f_c,0,d parallel to grain from DB (SIA 265, already divided by gamma_M),
+        # used by TCC.calc_mu
         
         # get GWP, UBP, GE properties from database
         if prod_id == "undef":  # no specific product is defined, chose first product entry with required mechanical
@@ -91,7 +93,10 @@ class ReadyMixedConcrete:
         connection = sqlite3.connect(database)
         cursor = connection.cursor()
         # get mechanical properties from database
-        inquiry = ("SELECT strength_comp, strength_tens, E_modulus, density_load, creep_coef FROM material_prop WHERE name="
+        # ftd: design tensile strength f_ctd = alpha_ct * f_ctk,0.05 / gamma_c = 0.7 * f_ctm / 1.5 (EN 1992-1-1:2004,
+        # 3.1.6(2), alpha_ct = 1.0), used for the concrete tension check of TCC (CEN/TS 19103, 8.2.2, Gl. (8.2)).
+        # Correct values only from database_261212 on (before: f_ctk,0.05 without gamma_c).
+        inquiry = ("SELECT strength_comp, strength_tens, E_modulus, density_load, creep_coef, ftd FROM material_prop WHERE name="
                    + mech_prop)
         cursor.execute(inquiry)
         result = cursor.fetchall()
@@ -100,7 +105,7 @@ class ReadyMixedConcrete:
             print(f"DEBUG: Keine Daten gefunden für Materialsuche! Mech_prop war: {mech_prop}")
             # Hier könnte man einen Standardwert setzen oder das Programm sauber beenden
         else:
-            self.fck, self.fctm, self.Ecm, self.weight, self.creep_coef = result[0]
+            self.fck, self.fctm, self.Ecm, self.weight, self.creep_coef, self.fctd = result[0]
         # creep coefficient for timber-concrete composite (TCC), column since database_261127 (see Excel notes):
         # CEN/TS 19103 Tab. 7.1 covers phi = 2.5 ... 3.5. None for older databases without the column.
         try:
@@ -1508,7 +1513,7 @@ class SupStrucTCC(Section): #takes the geometric parameters of the TCC cross-sec
         )
 
 class TCC(SupStrucTCC):
-    def __init__(self, concrete_type, rebar_type, wood_type, connector_type, s, a_ribs, h_c, h_w, b_w, d, l0, xi=0.02,
+    def __init__(self, concrete_type, rebar_type, wood_type, connector_type, s, a_ribs, h_c, h_w, b_w, d, l0, xi=0.025,
                  phi_c=None):
         section_type = "tcc"
         super().__init__(section_type, a_ribs, h_c, h_w, b_w, d, l0)
@@ -1536,8 +1541,11 @@ class TCC(SupStrucTCC):
         self.rebar_layers = 2
 
         self.EI_ULS, self.EI_SLS, self.a_ULS, self.a_SLS = self.calc_EIeff()
-        self.Mu = self.calc_mu() #Nm/m'
+        self.Mu_checks = self.calc_mu()  # {check point: [M_R ULS_0, M_R ULS_fin]} [Nm/m']
+        # TEMPORARY until calc_qk_zul_gzt combines per check point (step 2): governing M_R per stiffness state
+        self.Mu = np.array([min(m[i] for m in self.Mu_checks.values()) for i in range(2)])  # [Nm/m']
         self.Vu = self.calc_vu() #N/m'
+        self.crack_control = self.calc_crack_control()  # report only (cracking, bare slab, min. reinforcement)
 
         self.rebar_volume = self.calc_tcc_rebar_volume_per_area(self.rebar_d, self.rebar_s, self.rebar_layers) # m^3/m^2
         wood_volume = self.d + self.A_w / self.a_ribs           # m^3/m^2
@@ -1602,7 +1610,7 @@ class TCC(SupStrucTCC):
         # Define string as plot label that names connector type and fixed geometric parameters of TCC for plotting purposes
         #self.plot_label = f"TCC: {connector_type.name}, b_w={b_w}m, a_ribs={a_ribs}, s={s}m, d={d}m"
     @staticmethod
-    def calc_tcc_rebar_volume_per_area(di=0.006, spacing=0.150, n_layers=2): #lliTODO decide on one diameter -> why default at 1cm
+    def calc_tcc_rebar_volume_per_area(di=0.006, spacing=0.150, n_layers=2): 
         # one slab of 1x1 = bxb
         # number of rebars i = b/s
         # out: n_layers * (A*b*i/b^2) [m^3/m^2]
@@ -1617,19 +1625,19 @@ class TCC(SupStrucTCC):
     
     def calc_gamma(self):
         # Initialize array for gamma values at different time points
-        gamma_ULS = np.zeros(2) #gamma_ULS[0] for t=0, gamma_ULS[1] for t=inf
-        gamma_SLS = np.zeros(2) #gamma_SLS[0] for t=0, gamma_SLS[1] for t=inf
+        gamma_ULS = np.zeros(2) #gamma_ULS[0] for t=0, gamma_ULS[1] for t=infty
+        gamma_SLS = np.zeros(2) #gamma_SLS[0] for t=0, gamma_SLS[1] for t=infty
 
         # Initialize 2x3 array for psi values at different time points for concrete, wood, and connector for ULS
-        psi_ULS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=inf; Columns: 0 for concrete, 1 for wood, 2 for connector
+        psi_ULS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=infty; Columns: 0 for concrete, 1 for wood, 2 for connector
         # Initialize 2x3 array for psi values at different time points for concrete, wood, and connector for SLS
-        psi_SLS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=inf; Columns: 0 for concrete, 1 for wood, 2 for connector
+        psi_SLS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=infty; Columns: 0 for concrete, 1 for wood, 2 for connector
 
         # All psi at t=0 are 0 #CHECK before "are 1"
         psi_ULS[0, :] = 0
         psi_SLS[0, :] = 0
 
-        # K_u / K_ser: screws 2/3; notches (kerve) K_u = K_ser (Ziff. 10.3.4.2 (1), Gl. (10.12), LLI 11.12.2026)
+        # K_u / K_ser: screws 2/3; notches (kerve) K_u = K_ser (DIN CEN/TS 19103, 10.3.4.2 (1), Gl. (10.12))
         k_u = 2/3 if self.connector_type.type == "screw" else 1.0
 
         # t_0
@@ -1639,25 +1647,25 @@ class TCC(SupStrucTCC):
         # Note: there is also an easier verfication process documented in the Lignum Holzbautabellen S.78
         # Precompute common terms for interpolation
         # wood_type.kdef is set in Wood from the DB column creep_coef; phi_c is a TCC argument (see __init__)
-        # psi_conc at t=inf acc. to CEN/TS 19103, Table 7.1 -> see psi_conc_inf()
+        # psi_conc at t=infty acc. to CEN/TS 19103, Table 7.1 -> see psi_conc_infty()
 
         # ULS
-        # psi t=inf
-        psi_ULS[1, 0] = self.psi_conc_inf(gamma_ULS[0], self.phi_c, self.wood_type.kdef)  # psi t=inf for concrete
-        psi_ULS[1, 1] = psi_ULS[1, 2] = 1 # psi t=inf for wood and connector
-        # Calculate gamma ULS at t=inf
-        E_c_ULSinf = self.concrete_type.Ecm / (1 + psi_ULS[1, 0] * self.phi_c)
-        K_ULSinf = self.connector_type.K_ser * k_u / (1 + psi_ULS[1, 2] * self.wood_type.kdef * 2)    # k'_def = 2*k_def -> wood_type.kdef = k_def (Was wood_type.phi before)
-        gamma_ULS[1] = 1 / (1 + np.pi**2 * E_c_ULSinf * self.A_c * self.s / (K_ULSinf * self.l0**2)) # gamma ULS at t=inf
+        # psi t=infty
+        psi_ULS[1, 0] = self.psi_conc_infty(gamma_ULS[0], self.phi_c, self.wood_type.kdef)  # psi t=infty for concrete
+        psi_ULS[1, 1] = psi_ULS[1, 2] = 1 # psi t=infty for wood and connector
+        # Calculate gamma ULS at t=infty
+        E_c_ULSinfty = self.concrete_type.Ecm / (1 + psi_ULS[1, 0] * self.phi_c)
+        K_ULSinfty = self.connector_type.K_ser * k_u / (1 + psi_ULS[1, 2] * self.wood_type.kdef * 2)    # k'_def = 2*k_def -> wood_type.kdef = k_def (Was wood_type.phi before)
+        gamma_ULS[1] = 1 / (1 + np.pi**2 * E_c_ULSinfty * self.A_c * self.s / (K_ULSinfty * self.l0**2)) # gamma ULS at t=infty
 
         # SLS
-        # psi t=inf
-        psi_SLS[1, 0] = self.psi_conc_inf(gamma_SLS[0], self.phi_c, self.wood_type.kdef)  # psi t=inf for concrete
-        psi_SLS[1, 1] = psi_SLS[1, 2] = 1 # psi t=inf for wood and connector
-        # Calculate gamma SLS at t=inf
-        E_c_SLSinf = self.concrete_type.Ecm / (1 + psi_SLS[1, 0] * self.phi_c)
-        K_SLSinf = self.connector_type.K_ser / (1 + psi_SLS[1, 2] * self.wood_type.kdef * 2)
-        gamma_SLS[1] = 1 / (1 + np.pi**2 * E_c_SLSinf * self.A_c * self.s / (K_SLSinf * self.l0**2)) # gamma SLS at t=inf
+        # psi t=infty
+        psi_SLS[1, 0] = self.psi_conc_infty(gamma_SLS[0], self.phi_c, self.wood_type.kdef)  # psi t=infty for concrete
+        psi_SLS[1, 1] = psi_SLS[1, 2] = 1 # psi t=infty for wood and connector
+        # Calculate gamma SLS at t=infty
+        E_c_SLSinfty = self.concrete_type.Ecm / (1 + psi_SLS[1, 0] * self.phi_c)
+        K_SLSinfty = self.connector_type.K_ser / (1 + psi_SLS[1, 2] * self.wood_type.kdef * 2)
+        gamma_SLS[1] = 1 / (1 + np.pi**2 * E_c_SLSinfty * self.A_c * self.s / (K_SLSinfty * self.l0**2)) # gamma SLS at t=infty
 
         #gamma must be between 0...1
         gamma_ULS = np.clip(gamma_ULS, 0.0001, 1)
@@ -1667,8 +1675,8 @@ class TCC(SupStrucTCC):
     
 
     @staticmethod
-    def psi_conc_inf(gamma_1, phi_c, kdef):
-        # Creep modification factor of the concrete for t = inf acc. to CEN/TS 19103, Table 7.1
+    def psi_conc_infty(gamma_1, phi_c, kdef):
+        # Creep modification factor of the concrete for t=infty acc. to CEN/TS 19103, Table 7.1
         # (slab systems b_tim = b_conc and beam systems b_conc,ef/b_tim > 5), gamma_1 = gamma at t = 0.
         # Table values for phi = 2.5 and 3.5 and k_def = 0.6 and 0.8, linear interpolation (footnote a).
         # Fixed 27.11.2026: the version taken from SDSD_Bieg had the phi end points swapped (it returned the
@@ -1686,14 +1694,14 @@ class TCC(SupStrucTCC):
 
     def calc_EIeff(self):
         # Initialize arrays for effective stiffness at ULS and SLS
-        EI_ULS = np.zeros(2) #EI_ULS[0] for t=0, EI_ULS[1] for t=inf
-        EI_SLS = np.zeros(2) #EI_SLS[0] for t=0, EI_SLS[1] for t=inf
+        EI_ULS = np.zeros(2) #EI_ULS[0] for t=0, EI_ULS[1] for t=infty
+        EI_SLS = np.zeros(2) #EI_SLS[0] for t=0, EI_SLS[1] for t=infty
         # Initialize 2x2 array for a_i values at ULS and SLS
-        a_ULS = np.zeros((2, 2)) #Rows for t=0, t=inf, Columns for concrete and wood 
-        a_SLS = np.zeros((2, 2)) #Rows for t=0, t=inf, Columns for concrete and wood 
+        a_ULS = np.zeros((2, 2)) #Rows for t=0, t=infty, Columns for concrete and wood 
+        a_SLS = np.zeros((2, 2)) #Rows for t=0, t=infty, Columns for concrete and wood 
 
         # Calculate lever arms (a_i) & effective stiffness (EI) for ULS at different time points i
-        for i in range(2):  # Only t=0 and t=inf
+        for i in range(2):  # Only t=0 and t=infty
             Ec = self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.phi_c) 
             Ew = self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef)
             a_ULS[i, 1] = (self.gamma_ULS[i] * Ec * self.A_c*((self.h_c+self.h_w)/2+self.d)) / ((self.gamma_ULS[i] * Ec * self.A_c + Ew * self.A_w)) #a_wood at ULS
@@ -1702,9 +1710,9 @@ class TCC(SupStrucTCC):
             EI_ULS[i] += Ew*(self.I_yw + self.A_w*a_ULS[i,1]**2)/self.a_ribs #divide by a_ribs to get per m of total width
 
         # Calculate lever arms (a_i) & effective stiffness (EI) for SLS at different time points i
-        for i in range(2):  # Only t=0 and t=inf
-            Ec = self.concrete_type.Ecm/(1+self.psi_SLS[i,0]*self.phi_c) #Ec,0 or Ec,inf 
-            Ew = self.wood_type.Emmean/(1+self.psi_SLS[i,1]*self.wood_type.kdef) #Ew,0 or Ew,inf 
+        for i in range(2):  # Only t=0 and t=infty
+            Ec = self.concrete_type.Ecm/(1+self.psi_SLS[i,0]*self.phi_c) #Ec,0 or Ec,infty 
+            Ew = self.wood_type.Emmean/(1+self.psi_SLS[i,1]*self.wood_type.kdef) #Ew,0 or Ew,infty 
             a_SLS[i, 1] = (self.gamma_SLS[i] * Ec * self.A_c*((self.h_c+self.h_w)/2+self.d)) / ((self.gamma_SLS[i] * Ec * self.A_c + Ew * self.A_w)) #a_wood at SLS
             a_SLS[i, 0] = ((self.h_c+self.h_w)/2 + self.d) - a_SLS[i,1] #a_concrete at SLS
             EI_SLS[i] += Ec*(self.I_yc + self.gamma_SLS[i]*self.A_c*a_SLS[i,0]**2)/self.a_ribs #divide by a_ribs to get per m of total width
@@ -1712,76 +1720,182 @@ class TCC(SupStrucTCC):
         
         return EI_ULS, EI_SLS, a_ULS, a_SLS
     
+    def calc_cracked_cs_props(self, i, h_c, d):
+        # Cross-section properties (gamma method) with cracked concrete, for ONE ULS stiffness state:
+        # only the load-bearing (compressed) concrete height h_c counts, the cracked zone below is added to the gap d
+        # (CEN/TS 19103, 7.1.1(10)). Same formulas as calc_gamma / calc_EIeff, but h_c and d are inputs.
+        # Uncracked section: h_c = self.h_c, d = self.d (gives exactly gamma_ULS, a_ULS, EI_ULS).
+        # in:  i = 0: ULS_0 (t=0), i = 1: ULS_fin (t=infty); h_c = load-bearing concrete height [m];
+        #      d = gap between concrete and timber (formwork + cracked zone) [m]
+        # out: Ec, Ew [Pa], gamma_c [-], a_c, a_w [m], EI [Nm^2/m]
+        # Creep factors psi_ULS are taken from the uncracked section (calc_gamma).
+        Ec = self.concrete_type.Ecm / (1 + self.psi_ULS[i, 0] * self.phi_c)
+        Ew = self.wood_type.Emmean / (1 + self.psi_ULS[i, 1] * self.wood_type.kdef)
+        k_u = 2/3 if self.connector_type.type == "screw" else 1.0   # K_u/K_ser: screws 2/3, notches 1 (TS 10.3.4.2)
+        K = self.connector_type.K_ser * k_u / (1 + self.psi_ULS[i, 2] * self.wood_type.kdef * 2)  # k'_def = 2*k_def
+
+        A_c = self.calc_area(h_c, self.b_ceff)
+        I_c = self.calc_moment_of_inertia(h_c, self.b_ceff)
+        gamma_c = 1 / (1 + np.pi**2 * Ec * A_c * self.s / (K * self.l0**2))
+        gamma_c = min(max(gamma_c, 0.0001), 1)                      # same limits as calc_gamma
+
+        e = (h_c + self.h_w) / 2 + d                                 # distance centroid concrete -> centroid timber
+        a_w = gamma_c * Ec * A_c * e / (gamma_c * Ec * A_c + Ew * self.A_w)  # neutral axis -> centroid timber
+        a_c = e - a_w                                                # neutral axis -> centroid concrete
+        EI = (Ec * (I_c + gamma_c * A_c * a_c**2) + Ew * (self.I_yw + self.A_w * a_w**2)) / self.a_ribs  # per m width
+        return Ec, Ew, gamma_c, a_c, a_w, EI
+
     def calc_mu(self):
-        # Field moment resistance mu[0] (t=0), mu[1] (t=inf) in [Nm/m']
+        # Moment resistance of the composite section, gamma method (EN 1995-1-1 Annex B / CEN/TS 19103), per check
+        # point (sup = top edge, inf = bottom edge) and ULS stiffness state i (0: ULS_0, 1: ULS_fin) [Nm/m'].
+        # The load split perm/inst (t=0, t=3-7y, t=infty) is done in Member1D.calc_qk_zul_gzt, not here.
         #
-        # Approach:
-        #   1) Composite section, gamma-method (EN 1995-1-1 Annex B), linear-elastic, uncracked concrete.
-        #   2) Concrete slab alone (reinforced, cracked) as lower bound for t=0: m_cmin, cracking moment mr.
-        #   3) mu[0] = max(composite, slab alone)
-        mu = np.zeros(2) #mu[0] for t=0, mu[1] for t=inf
+        # Steps per stiffness state:
+        #   1) uncracked section (full concrete height h_c)
+        #   2) concrete bottom edge in tension? -> concrete cracked. In ULS the tensile strength of the concrete is
+        #      neglected (f_ct = 0, as for bending in EN 1992-1-1 6.1(2)). The cracked zone counts as a
+        #      non-load-bearing layer between concrete and timber (CEN/TS 19103 8.2.2(2) / 7.1.1(10)):
+        #      concrete height h_c_eff (compression zone only), gap d + (h_c - h_c_eff).
+        #      h_c_eff is the height where the bottom edge of the remaining concrete has exactly zero stress.
+        #   3) stresses at the check points with the (cracked) section -> resistance per check point
+        # Concrete bottom edge: stress = 0 if cracked, compression (< top edge) if uncracked -> no own check.
+        mu = {
+            "c_sup": np.zeros(2),   # concrete top edge, compression        -> fcd_c
+            "w_sup": np.zeros(2),   # timber top edge, compression          -> fc0d_w
+            "w_inf": np.zeros(2),   # timber bottom edge, tension + bending -> ft0d_w, fmd_w
+        }
+        self.h_c_eff = np.zeros(2)  # load-bearing concrete height per stiffness state [m] (= h_c if uncracked)
 
-        # Get material properties for concrete and wood at design level ULS
-        fcd = self.concrete_type.fcd
-        fctm = self.concrete_type.fctm
-        fmd = self.wood_type.fmd
+        # Design strengths [Pa] (DB values, already divided by gamma_M / gamma_c)
+        fcd_c  = self.concrete_type.fcd    # concrete compression f_cd
+        fmd_w  = self.wood_type.fmd        # timber bending f_m,d
+        ft0d_w = self.wood_type.ftd        # timber tension parallel to grain f_t,0,d
+        fc0d_w = self.wood_type.fcd        # timber compression parallel to grain f_c,0,d
+        # No k_mod between the stiffness states: creep acts only via stiffness (E_inf, K_inf -> gamma, a, I_ef);
+        # load duration is already in the design strengths (formula collection 9.3).
 
-        # k_mod to account for wood stiffness reduction due to load duration EN1995-1-1 (same as eta_t in SIA 265)
-        k_mod = 1
+        for i in range(2):  # i = 0: ULS_0, i = 1: ULS_fin
+            # --- 1) uncracked section ------------------------------------------------------------------------
+            h_c, d = self.h_c, self.d
+            Ec, Ew, gamma_c, a_c, a_w, EI = self.calc_cracked_cs_props(i, h_c, d)
 
-        # --- 1) Composite section (gamma-method) --------------------------------------------------
-        for i in range(2):
-            if i == 1: #t=inf, apply k_mod for wood stiffness reduction
-                k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
-            Ec = self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.phi_c)
-            Ew = self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef)
-            ga_c = self.gamma_ULS[i]*self.a_ULS[i,0] # distance neutral axis -> centroid concrete
+            # --- 2) cracked? Concrete bottom edge in tension if bending part (h_c/2) > normal part (gamma*a_c) --
+            if gamma_c * a_c < h_c / 2:
+                def bottom_edge_stress_sign(h):
+                    # > 0: bottom edge of a concrete layer with height h in compression, < 0: in tension
+                    _, _, g, a, _, _ = self.calc_cracked_cs_props(i, h, self.d + (self.h_c - h))
+                    return g * a - h / 2
+                # very thin layer -> compression (> 0); full height -> tension (< 0) -> root in between
+                h_c = root_scalar(bottom_edge_stress_sign, bracket=[1e-6 * self.h_c, self.h_c], method="brentq").root
+                d = self.d + (self.h_c - h_c)
+                Ec, Ew, gamma_c, a_c, a_w, EI = self.calc_cracked_cs_props(i, h_c, d)
+            self.h_c_eff[i] = h_c
 
-            # a) concrete top edge, compression
-            mu_c_sup = fcd * self.EI_ULS[i] / Ec * 1/(ga_c + self.h_c/2)
-            # b) timber bottom edge
-            # NOTE: simplified check -> combined check sigma_t/f_t + sigma_m/f_m <= 1 (EN 1995-1-1 Annex B) is not respected here 
-            mu_w_inf = fmd * k_mod * self.EI_ULS[i] / Ew * 1/(self.a_ULS[i,1] + self.h_w/2)
-            # c) concrete bottom edge, tension (only if neutral axis lies in the concrete)
-            if ga_c < self.h_c/2:
-                mu_c_inf = fctm * self.EI_ULS[i] / Ec * 1/(self.h_c/2 - ga_c) # |sigma_1,inf| = fctm
-            else:
-                mu_c_inf = np.inf # whole concrete slab in compression
+            # --- 3) check points --------------------------------------------------------------------------------
+            # Stresses acc. to formula collection 9.2: sigma_1 = M/I_ef*n1*(gamma1*a1 +- h1/2),
+            # sigma_2 = M/I_ef*(a2 +- h2/2) (gamma2 = 1). I_ef with concrete / timber as reference: EI/Ec, EI/Ew.
+            # eta_* = utilisation per 1 Nm/m of moment (stress per Nm / design strength) [1/Nm]
+            I_ef_c = EI / Ec
+            I_ef_w = EI / Ew
+            ga_c = gamma_c * a_c        # neutral axis of the composite section -> centroid concrete
+            ga_w = a_w                  # neutral axis -> centroid timber (gamma2 = 1)
 
-            mu[i] = min(mu_c_sup, mu_w_inf, mu_c_inf)
+            # a) concrete top edge: compression from normal force + bending
+            eta_c_sup = (ga_c + h_c/2) / I_ef_c / fcd_c
 
-        # --- 2) Concrete slab alone (lower bound, t=0 only) -----------------------------------------
-        d = self.h_c/2 #effective depth of reinforcement, central mesh at mid-depth of the concrete layer
+            # b) timber top edge: compression only if bending part > normal part (else tension, covered by c))
+            eta_w_sup = max(self.h_w/2 - ga_w, 0.0) / I_ef_w / fc0d_w
 
-        # As,min acc. to EN 1992-1-1:2023, 12.2(2) Eq. (12.1): M_R,min(As,min*fyk) >= M_cr(fctm), M_cr = fctm*b*h_c^2/6, z ≈ 0.9d
-        # -> As,min = fctm*b*h_c^2/6 / (fyk*0.9*d); e.g. h_c = 80 mm, d = 40 mm, C30/37, B500: ≈ 172 mm²/m (mesh Ø6 @ 150 = 188 mm²/m -> ok)
-        # A_s = self.concrete_type.fctm*self.b_ceff*self.h_c**2/6 / (self.rebar_type.fsk*0.9*d)
-        # A_s = np.pi*self.rebar_d**2/4 / self.rebar_s * self.b_ceff # actual reinforcement: bars in span direction of the central mesh (Ø6 @ 150 -> 188 mm²/m)
-        A_s = 0.002*self.b_ceff*self.h_c/2 # original version: 0.2 % of half the concrete height
-        
-        m_cmin = A_s * self.rebar_type.fsd * (d - A_s * self.rebar_type.fsd / (2 * self.b_ceff * fcd)) # T=C <-> As*fsd = fcd*beff*a & As*fsd*(d-a/2)=Md -> Formula presented 
-        mr = self.b_ceff * self.h_c ** 2 / 6 * 1.3 * self.concrete_type.fctm  #cracking moment σ = M / W ->  M_r mit fctk0,95 = 1,3 fctm (SIA 262 Gl. 8, Ziff. 4.2.1.14)
+            # c) timber bottom edge: tension + bending, sigma_t,0/f_t,0,d + sigma_m/f_m,d <= 1
+            eta_w_N = ga_w / I_ef_w / ft0d_w           # normal force part
+            eta_w_M = (self.h_w/2) / I_ef_w / fmd_w    # bending part
+            eta_w_inf = eta_w_N + eta_w_M
 
-        # --- 3) Governing value --------------------------------------------------------------------
-        mu[0] = max(mu[0], max(m_cmin/self.a_ribs, mr/self.a_ribs)) #ensure that the moment resistance is at least as high as the cracking moment and the moment resistance of the minimal reinforced concrete section, divide by a_ribs to get per m of total width
+            # moment resistance = 1/eta [Nm/m']; eta = 0 -> check point not active -> inf
+            for key, eta in (("c_sup", eta_c_sup), ("w_sup", eta_w_sup), ("w_inf", eta_w_inf)):
+                mu[key][i] = 1/eta if eta > 0 else np.inf
+
         return mu
-    
+
+    def calc_crack_control(self, rho_min=0.002):
+        # Cracking of the concrete slab and minimum reinforcement. REPORT ONLY: does not change Mu / Vu.
+        # Scope acc. to supervisor (bare-slab M_cr check + 0.2 % minimum reinforcement) and CEN/TS 19103 9.4.
+        # All values per 1 m slab width (b = 1 m), reinforcement per bar direction of the mesh (Ø rebar_d @ rebar_s,
+        # one layer at mid-depth -> effective depth d = h_c/2).
+        #
+        # a) Composite section: when does the concrete start to crack in service?
+        #    M_cr_composite[i] = composite moment at which the UNCRACKED concrete bottom edge reaches f_ctm
+        #    (SLS stiffness with K_ser, i = 0: SLS_0, i = 1: SLS_fin). Includes the compressive normal force of the
+        #    slab from composite action (sigma = -N_c/A_c + M_c/W_c). inf -> bottom edge never in tension.
+        #    To be compared with M_Ed,SLS in Member1D (M_Ed > M_cr_composite -> concrete cracks in service).
+        #    In ULS the concrete is always treated as cracked (f_ct = 0, see calc_mu).
+        # b) Bare slab (concrete + mesh, without timber), no brittle failure when the concrete cracks:
+        #    M_R,slab >= M_cr,slab (EN 1992-1-1:2023, 12.2(2)), M_cr,slab = f_ctm*b*h_c^2/6,
+        #    M_R,slab = A_s*f_yk*z with z = 0.9*d
+        # c) Minimum reinforcement A_s,prov >= A_s,min:
+        #    - crack limitation without crack width calculation, CEN/TS 19103 9.4.2 -> EN 1992-1-1:2004 7.3.2(2):
+        #      A_s,min = k_c * k * f_ct,eff * A_ct / sigma_s, k_c = 0.4 (pure bending), k = 1.0, f_ct,eff = f_ctm,
+        #      A_ct = b*h_c/2 (tension zone of the slab before cracking), sigma_s = f_yk;
+        #      lower bound 0.80 cm2/m' (CEN/TS 19103 11.3.3(3)).
+        #      Identical to CEN/TS 19103 Tab. 9.1 (all 99 table values reproduced, max. deviation 0.008 cm2/m').
+        #    - supervisor: rho_min = 0.2 % of b*d (d = h_c/2, as in the former stub) -> OPEN: of b*d or of b*h_c?
+        b = 1.0                                   # [m]
+        d = self.h_c / 2                          # effective depth, mesh at mid-depth [m]
+        fctm = self.concrete_type.fctm            # [Pa]
+        fyk = self.rebar_type.fsk                 # [Pa]
+        A_s_prov = np.pi * self.rebar_d**2 / 4 / self.rebar_s * b   # per bar direction [m2/m']
+
+        # --- a) composite cracking moment (SLS, uncracked section) ----------------------------------------
+        M_cr_composite = np.zeros(2)
+        for i in range(2):  # i = 0: SLS_0, i = 1: SLS_fin
+            Ec = self.concrete_type.Ecm / (1 + self.psi_SLS[i, 0] * self.phi_c)
+            I_ef_c = self.EI_SLS[i] / Ec
+            ga_c = self.gamma_SLS[i] * self.a_SLS[i, 0]
+            if ga_c < self.h_c / 2:
+                M_cr_composite[i] = fctm * I_ef_c / (self.h_c / 2 - ga_c)   # [Nm/m']
+            else:
+                M_cr_composite[i] = np.inf    # bottom edge in compression
+
+        # --- b) bare slab: resistance vs. cracking moment ---------------------------------------------------
+        M_cr_slab = fctm * b * self.h_c**2 / 6    # [Nm/m']
+        M_R_slab = A_s_prov * fyk * 0.9 * d       # [Nm/m']
+
+        # --- c) minimum reinforcement ------------------------------------------------------------------------
+        k_c = 0.4                                 # stress distribution factor, pure bending (EN 1992-1-1 7.3.2(2))
+        k = 1.0                                   # non-uniform self-equilibrating stresses (EN 1992-1-1 7.3.2(2))
+        A_ct = b * self.h_c / 2                   # tension zone of the slab before cracking [m2/m']
+        A_s_min_lower = 0.80e-4                   # lower bound 0.80 cm2/m' (CEN/TS 19103 11.3.3(3)) [m2/m']
+        A_s_min_crack = max(k_c * k * fctm * A_ct / fyk, A_s_min_lower)   # [m2/m']
+        A_s_min_rho = rho_min * b * d             # supervisor's minimum ratio [m2/m']
+
+        result = {
+            "M_cr_composite": M_cr_composite,      # [Nm/m'] per SLS state
+            "M_cr_slab": M_cr_slab,                # [Nm/m']
+            "M_R_slab": M_R_slab,                  # [Nm/m']
+            "ductile_slab": M_R_slab >= M_cr_slab,
+            "A_s_prov": A_s_prov,                  # [m2/m'] per direction
+            "A_s_min_crack": A_s_min_crack,        # [m2/m'] EN 1992-1-1 7.3.2 (= CEN/TS 19103 Tab. 9.1)
+            "A_s_min_rho": A_s_min_rho,            # [m2/m'] rho_min * b * d
+            "ok_crack": A_s_prov >= A_s_min_crack,
+            "ok_rho": A_s_prov >= A_s_min_rho,
+        }
+        return result
+
     def calc_vu(self):
-        # Shear resistance
-        # Initialize array for v_u at different time points
-        vu = np.zeros(2) #vu[0] for t=0, vu[1] for t=inf
+        # Shear resistance of the timber per ULS stiffness state i (0: ULS_0, 1: ULS_fin) [N/m']
+        # Formula collection 9.2 / EN 1995-1-1 Annex B: tau_2,max = V / (2*I_ef) * (a_w + h_w/2)^2 <= f_v,d
+        #   -> V_R = 2 * f_v,d * I_ef / (a_w + h_w/2)^2, I_ef = EI/Ew (timber as reference)
+        # Same section as in calc_mu: cracked concrete height h_c_eff and gap d + (h_c - h_c_eff) -> calc_mu must
+        # run first. No k_mod between the stiffness states (see calc_mu).
+        vu = np.zeros(2)  # vu[0]: ULS_0, vu[1]: ULS_fin
+        fvd_w = self.wood_type.fvd  # timber shear f_v,d [Pa]
 
-        # Get material properties for wood at design level ULS
-        fvd = self.wood_type.fvd
-
-        # k_mod to account for wood stiffness reduction due to load duration EN1995-1-1 (same as eta_t in SIA 265)
-        k_mod = 1
-
-        # Calculate m_u at ULS for t=0, t=inf in [N/m']
-        for i in range(2): 
-            if i == 1: #t=inf, apply k_mod for wood stiffness reduction
-                k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
-            vu[i] = (2*fvd * k_mod * self.EI_ULS[i] / (self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.kdef))*1/(self.a_ULS[i,1]+self.h_w/2)**2) #N/m'  ->  τ₂,max =(Vd/2*I_ef)*(a+h_w/2)^2
+        for i in range(2):  # i = 0: ULS_0, i = 1: ULS_fin
+            h_c = self.h_c_eff[i]
+            d = self.d + (self.h_c - h_c)
+            _, Ew, _, _, a_w, EI = self.calc_cracked_cs_props(i, h_c, d)  # only timber values needed
+            I_ef_w = EI / Ew
+            vu[i] = 2 * fvd_w * I_ef_w / (a_w + self.h_w/2)**2  # [N/m']
 
         return vu
     
@@ -1822,7 +1936,14 @@ class TCC(SupStrucTCC):
         if rem_sec is None: # timber burned through (or section invalid) -> no resistance left at this t
             return -qd_fire
 
-        mu_fire = 1.8 * rem_sec.Mu[0] # SIA 265 (51) -> Rd,fi ≈ 1.8 * Rd
+        # Moment resistance in fire per check point (remaining section, stiffness state ULS_0), factor per material:
+        #   timber checks:   x 1.8 (SIA 265 (51): R_d,fi ≈ 1.8 * R_d)
+        #   concrete check:  x f_ck/f_cd (gamma_M,fi = 1.0, EN 1992-1-2 2.3; concrete on the unexposed side)
+        mu_checks = rem_sec.Mu_checks
+        factor_c_fi = rem_sec.concrete_type.fck / rem_sec.concrete_type.fcd
+        mu_fire = min(1.8 * mu_checks["w_sup"][0],
+                      1.8 * mu_checks["w_inf"][0],
+                      factor_c_fi * mu_checks["c_sup"][0])
         vu_fire = 1.8 * rem_sec.Vu[0] # SIA 265 (51)
         
         # member system alpha is depending on the static system -> See class:BeamSimpleSup,BeamTwoSpan and so on

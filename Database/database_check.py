@@ -3,7 +3,7 @@ import sqlite3
 import numpy as np
 
 # 1. Daten aus der SQLite-Datenbank laden
-conn = sqlite3.connect("database_261130.db")
+conn = sqlite3.connect("database_261212.db")
 df_db = pd.read_sql_query("SELECT * FROM products", conn)
 conn.close()
 
