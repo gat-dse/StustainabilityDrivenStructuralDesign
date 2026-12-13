@@ -38,14 +38,18 @@ Code in `Workflow/struct_analysis.py` (line numbers as of 13.12.):
   concrete height h_c and gap d. Same formulas as `calc_gamma`/`calc_EIeff` (checked: identical for h_c = self.h_c).
 - **`TCC.calc_mu`** (l.1748), per ULS stiffness state i (0: ULS_0, 1: ULS_fin):
   1) uncracked section; 2) if γ₁a₁ < h_c/2 (bottom edge in tension) → cracked: solve h_c_eff with σ(bottom of h_c_eff) = 0
-  (brentq), gap d + (h_c − h_c_eff), recompute; 3) η = stress per 1 Nm / design strength at ①③④, **M_R = 1/η**.
+  (brentq), gap d + (h_c − h_c_eff), recompute (f_ct = 0: TS 7.1.1(9); gap: 7.1.1(10); mesh in the cracked zone
+  neglected, E_s·A_s ≈ 2 % of E_c·A_c,eff); ULS_fin uses at most h_c_eff of ULS_0 (note to 7.1.1(10): cracks remain;
+  effect on M_R,fin −0.1…+1.1 %); 3) η = stress per 1 Nm / design strength at ①③④, **M_R = 1/η**.
   Returns `{"c_sup", "w_sup", "w_inf"}: [M_R ULS_0, M_R ULS_fin]` → `self.Mu_checks`; also `self.h_c_eff[i]`.
   No `k_mod` between the states (creep only via stiffness; formula collection 9.3).
 - **`TCC.__init__`** (l.1544): `self.Mu = min over Mu_checks per state` is **TEMPORARY** (compatibility for
   `calc_qk_zul_gzt`, `fire_minimizer`, `struct_optimization.py:1406`) until part 2.
 - **`TCC.calc_vu`** (l.1884): uses the same cracked section, `k_mod` removed.
-- **`TCC.fire_minimizer`** (l.1925): fire factor per check point: timber × 1.8 (SIA 265 (51)), concrete c_sup ×
-  f_ck/f_cd (EN 1992-1-2 2.3, γ_M,fi = 1.0).
+- **`TCC.fire_minimizer`** (l.1925): fire factor per check point: timber × 1.8 (SIA 265 4.5.2.5 eq. (265.51), only
+  timber/wood-based materials), concrete c_sup × f_ck/f_cd → σ_c,d,fi ≤ f_ck (Lignum bsv 3.1 appendix 4, A.4.7 eq. (A4);
+  EN 1995-1-2:2025 7.2.5.1(6): concrete acc. to EN 1992-1-2). Connector in fire for step 3: Lignum A.4.8 eq. (A5)
+  R_d,fi = k_mod,fi·R_v,k, R_v,k per SFS VB screw pair from eq. (A1) → possible F_Rk source.
 - **`TCC.calc_crack_control(rho_min=0.002)`** (l.1820), report only, stored in `self.crack_control`:
   a) `M_cr_composite[i]`: composite moment at which the uncracked concrete bottom edge reaches f_ctm (SLS stiffness,
   includes N_c) → compare with M_Ed,SLS in Member1D (part 2);

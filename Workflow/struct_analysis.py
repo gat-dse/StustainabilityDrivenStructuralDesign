@@ -1723,7 +1723,7 @@ class TCC(SupStrucTCC):
     def calc_cracked_cs_props(self, i, h_c, d):
         # Cross-section properties (gamma method) with cracked concrete, for ONE ULS stiffness state:
         # only the load-bearing (compressed) concrete height h_c counts, the cracked zone below is added to the gap d
-        # (CEN/TS 19103, 7.1.1(10)). Same formulas as calc_gamma / calc_EIeff, but h_c and d are inputs.
+        # (CEN/TS 19103, 7.1.1(9)&10)). Same formulas as calc_gamma / calc_EIeff, but h_c and d are inputs.
         # Uncracked section: h_c = self.h_c, d = self.d (gives exactly gamma_ULS, a_ULS, EI_ULS).
         # in:  i = 0: ULS_0 (t=0), i = 1: ULS_fin (t=infty); h_c = load-bearing concrete height [m];
         #      d = gap between concrete and timber (formwork + cracked zone) [m]
@@ -1753,10 +1753,16 @@ class TCC(SupStrucTCC):
         # Steps per stiffness state:
         #   1) uncracked section (full concrete height h_c)
         #   2) concrete bottom edge in tension? -> concrete cracked. In ULS the tensile strength of the concrete is
-        #      neglected (f_ct = 0, as for bending in EN 1992-1-1 6.1(2)). The cracked zone counts as a
-        #      non-load-bearing layer between concrete and timber (CEN/TS 19103 8.2.2(2) / 7.1.1(10)):
-        #      concrete height h_c_eff (compression zone only), gap d + (h_c - h_c_eff).
+        #      neglected: tensile strength in cracked regions = 0 (CEN/TS 19103 7.1.1(9); as for bending in
+        #      EN 1992-1-1 6.1(2)P). Every tension counts as cracked (load-independent, conservative: compared with
+        #      the exact rule "uncracked up to sigma_t = f_ctd, TS 8.2.2(8.2)" max. 2.7 % lower M_R, see HANDOFF).
+        #      The cracked zone counts as a non-load-bearing layer between the timber and the compression zone of
+        #      the concrete (CEN/TS 19103 8.2.2(2) -> 7.1.1(10)): concrete height h_c_eff, gap d + (h_c - h_c_eff).
         #      h_c_eff is the height where the bottom edge of the remaining concrete has exactly zero stress.
+        #      The reinforcement mesh in the cracked zone is neglected (allowed by 7.1.1(10), conservative;
+        #      E_s*A_s of Ø6 @ 150 is only ~2 % of E_c*A_c,eff).
+        #      ULS_fin: the cracked zone is at least the one of ULS_0, because cracks formed by all load
+        #      combinations up to the considered time remain (note to 7.1.1(10)) -> h_c_eff[1] <= h_c_eff[0].
         #   3) stresses at the check points with the (cracked) section -> resistance per check point
         # Concrete bottom edge: stress = 0 if cracked, compression (< top edge) if uncracked -> no own check.
         mu = {
@@ -1787,6 +1793,12 @@ class TCC(SupStrucTCC):
                     return g * a - h / 2
                 # very thin layer -> compression (> 0); full height -> tension (< 0) -> root in between
                 h_c = root_scalar(bottom_edge_stress_sign, bracket=[1e-6 * self.h_c, self.h_c], method="brentq").root
+
+            # cumulative cracking (note to TS 7.1.1(10)): at ULS_fin at least the cracked zone of ULS_0
+            if i == 1:
+                h_c = min(h_c, self.h_c_eff[0])
+
+            if h_c < self.h_c:  # cracked -> section properties with the remaining concrete height
                 d = self.d + (self.h_c - h_c)
                 Ec, Ew, gamma_c, a_c, a_w, EI = self.calc_cracked_cs_props(i, h_c, d)
             self.h_c_eff[i] = h_c
@@ -1937,8 +1949,11 @@ class TCC(SupStrucTCC):
             return -qd_fire
 
         # Moment resistance in fire per check point (remaining section, stiffness state ULS_0), factor per material:
-        #   timber checks:   x 1.8 (SIA 265 (51): R_d,fi ≈ 1.8 * R_d)
-        #   concrete check:  x f_ck/f_cd (gamma_M,fi = 1.0, EN 1992-1-2 2.3; concrete on the unexposed side)
+        #   timber checks:   x 1.8 (SIA 265 4.5.2.5, eq. (265.51): R_d,fi ≈ 1.8 * R_d, only for components of timber
+        #                    and wood-based materials with the ideal residual section; Lignum bsv 3.1, 3.2.3)
+        #   concrete check:  x f_ck/f_cd -> sigma_c,d,fi <= f_ck (Lignum bsv 3.1, appendix 4 TCC slabs, A.4.7 eq. (A4));
+        #                    concrete designed acc. to EN 1992-1-2, not with the timber factor (EN 1995-1-2:2025,
+        #                    7.2.5.1(6))
         mu_checks = rem_sec.Mu_checks
         factor_c_fi = rem_sec.concrete_type.fck / rem_sec.concrete_type.fcd
         mu_fire = min(1.8 * mu_checks["w_sup"][0],
