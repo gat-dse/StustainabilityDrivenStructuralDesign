@@ -27,7 +27,7 @@ DEFAULTS = {
     "basetype": "epd",          # data basis: "epd" (product EPDs) or "kbob" (generic KBOB v9.0 values)
     "alg": "TPE",               # rc sections: "basinhoppin" or "TPE" (wd_rec / wd_rib use their own algorithm)
     "max_iter": 100,             # max. number of iterations per optimization. Higher value leads to better results
-    "lengths": [4, 6, 8, 10, 12],  # system lengths [m], at least 2 values
+    "lengths": [4,5,6,7,8,9,10,11,12],  # system lengths [m], at least 2 values
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
     "optima": ["GWP"],          # "GWP" (min. GWP), "h" (min. height); several possible; wd_rec ignores this
     "g2k": 0.75e3,              # n.t. Einbauten [N/m2]
@@ -53,14 +53,17 @@ DEFAULTS = {
 # "rc_rib"   | "Schuettung", "massiv", "Schuettung_Anhydrit", "massiv_Anhydrit"
 # "wd_rec"   | "Vollholz", "Vollholz_Anhydrit"
 # "wd_rib"   | "Hohlkasten", "Hohlkasten_Anhydrit"
+
+
+#Testlauf
 RUNS = [
-    {"crsec_type": "rc_rec", "floor": "massiv"},
-    {"crsec_type": "rc_rib", "floor": "Schuettung"},
-    {"crsec_type": "wd_rec", "floor": "Vollholz"},
-    {"crsec_type": "wd_rib", "floor": "Hohlkasten"},
-    # {"crsec_type": "rc_rec", "floor": "massiv", "sound": "erh"},
-    # {"crsec_type": "rc_rec", "floor": "massiv", "system": "Continuous 1D"},
-    # {"crsec_type": "rc_rib", "floor": "Schuettung", "system": "Continuous 1D"},
+    {"crsec_type": "rc_rec", "floor": "massiv", "basetype": "epd"},
+    {"crsec_type": "rc_rec", "floor": "massiv_Anhydrit", "basetype": "kbob", "system": "Continuous 1D", "sound": "erh"},
+    {"crsec_type": "rc_rib", "floor": "Schuettung", "basetype": "epd"},
+    {"crsec_type": "wd_rec", "floor": "Vollholz", "basetype": "epd"},
+    {"crsec_type": "wd_rib", "floor": "Hohlkasten", "basetype": "epd"},
+    {"crsec_type": "wd_rec", "floor": "Vollholz_Anhydrit", "basetype": "kbob", "sound": "erh", "use": "Buero", "qk": 3e3},
+    {"crsec_type": "wd_rib", "floor": "Hohlkasten_Anhydrit", "basetype": "kbob", "sound": "erh", "use": "Buero", "qk": 3e3},
 ]
 
 
@@ -83,7 +86,7 @@ import importlib
 from datetime import datetime
 from openpyxl.styles import PatternFill
 
-database_name = "database_261009.db"
+database_name = "database_261217.db"
 results_folder = "Results"
 
 # define service limit state criteria
