@@ -1,7 +1,7 @@
 # TEMPLATE for running examples (1D members: 261203_Template_Examples_1D.py): 2D square reinforced concrete slabs
 # (rc_rec) with different supports and settings.
 #
-# HOW TO USE: copy this file and only adjust PART 1 (DEFAULTS and RUNS).
+# HOW TO USE: copy this file and only adjust PART 1 (PAKET or DEFAULTS and RUNS).
 # Before the first optimization starts, all runs are checked (allowed values, allowed combinations, products and spans
 # in the database). If anything is wrong, the script stops with a list of all errors and nothing is optimized.
 # The results are written into one Excel (Results/<timestamp>_Members_2D.xlsx): one sheet per run (00, 01, ...) with
@@ -13,6 +13,9 @@
 # PART 1: SETTINGS (adjust here)
 # ======================================================================================================================
 
+# PAKET: name of a package from 261217_Pakete_2D.py (all 64 combinations, e.g. "LL-frei_epd"); it replaces RUNS
+#        and is added to the result file names. None: the list RUNS below is used
+PAKET = None
 # True: only check the runs and print the overview table, no optimization
 CHECK_ONLY = False
 # True: additionally save the batch file (every optimized member of every run, incl. infeasible ones)
@@ -27,8 +30,8 @@ DEFAULTS = {
     "basetype": "epd",          # data basis: "epd" (product EPDs) or "kbob" (generic KBOB v9.0 values)
     "alg": "TPE",               # "TPE" or "basinhoppin"
     "max_iter": 800,            # max. number of iterations per optimization (TPE: 50 gives far too high GWP, 800 is close to converged)
-    "lengths": [3, 5, 6, 8, 10],  # slab spans [m] (square slabs, lx = ly), at least 2 values from the database:
-                                # 3, 4, 5, 6, 7, 8, 10, 12, 16 (PL-eingespannt: no 4)
+    "lengths": [4, 5, 6, 7, 8, 9, 10, 11, 12],  # slab spans [m] (square slabs, lx = ly), at least 2 values from the
+                                # database: 3 to 16 in steps of 1 m (PL-eingespannt: only 3, 5, 6, 7, 8, 10, 12, 16)
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
     "optima": ["GWP"],          # "GWP" (min. GWP), "h" (min. height); several possible
     "g2k": 0.75e3,              # n.t. Einbauten [N/m2]
@@ -39,11 +42,11 @@ DEFAULTS = {
                                 # has no minmin / maxmax (only mean). False: every concrete x every rebar
                                 # (variant "all", much longer runtime).
                                 # Members file: best member per span within each variant (all strength classes
-                                # compete); only for basetype "epd", ignored for "kbob"
+                                # compete); same for basetype "epd" and "kbob"
     "mean_gwp": True,           # True: additional "mean sections" (variant "mean"): one per strength class of
                                 # concrete, with the density-weighted mean GWP and the mean density of all products
                                 # of that class (GWP * density = mean CO2 per m3); rebar (B500B) is a mean as well;
-                                # only for basetype "epd", ignored for "kbob"
+                                # same for basetype "epd" and "kbob"
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -52,7 +55,7 @@ DEFAULTS = {
 RUNS = [
     {"support": "LL-frei", "floor": "massiv"},
     {"support": "LL-eingespannt", "floor": "massiv"},
-    {"support": "PL-eingespannt", "floor": "massiv"},
+    {"support": "PL-eingespannt", "floor": "massiv", "lengths": [3, 5, 6, 8, 10]},
 ]
 
 
@@ -76,8 +79,8 @@ import importlib
 from datetime import datetime
 from openpyxl.styles import PatternFill
 
-database_name = "database_261009.db"
-slab_database_name = "260625_slab_properties.db"
+database_name = "database_261217.db"
+slab_database_name = "261217_slab_properties.db"  # same file as in struct_analysis.Slab
 results_folder = "Results"
 
 # define service limit state criteria
@@ -159,6 +162,7 @@ def check_database(batch):
     err = []
     connection = sqlite3.connect(database_name)
     cursor = connection.cursor()
+    # min_max_only only for EPD: KBOB rows have no MIN_MAX = 1, their min / max is picked from the GWP values
     for base, min_max_only in sorted({(run["basetype"], run["min_max_only"] and run["basetype"] == "epd") for run in batch}):
         for mat_name in MAT_NAMES:  # same query as plot_dataset
             cursor.execute("SELECT COUNT(*) FROM products WHERE DENSITY IS NOT NULL AND MECH_PROP IS NOT NULL"
@@ -168,7 +172,7 @@ def check_database(batch):
                 err.append(f"no product for material {mat_name} with basetype {base!r}, min_max_only={min_max_only}")
         try:
             opt_and_plot.get_low_high_prod_ids(cursor, "Steel_reinforcing_bar", "B500B", base)
-            if base == "epd" and any(run["mean_gwp"] for run in batch if run["basetype"] == base):
+            if any(run["mean_gwp"] for run in batch if run["basetype"] == base):
                 opt_and_plot.get_mean_materials(cursor, "Steel_reinforcing_bar", "B500B", base)
         except ValueError as e:
             err.append(str(e))
@@ -194,10 +198,9 @@ def check_database(batch):
 
 def effective_key(run):
     # fingerprint of all settings that change the result; equal keys = duplicate runs
-    # ignored settings are set to False: min_max_only and mean_gwp for kbob
     return (run["support"], run["sound"], run["floor"], run["basetype"], run["alg"], run["max_iter"], tuple(run["lengths"]),
             tuple(run["criteria"]), tuple(run["optima"]), run["g2k"], run["qk"],
-            run["min_max_only"] and run["basetype"] == "epd", run["mean_gwp"] and run["basetype"] == "epd")
+            run["min_max_only"], run["mean_gwp"])
 
 
 def prepare_runs(runs):
@@ -428,6 +431,11 @@ def best_rows(run, run_rows):
 
 #-----------------------------------------------------------------------------------------------------------------------
 # CHECK RUNS (shows only the runs and stops here if anything is wrong)
+if PAKET is not None:
+    PAKETE = importlib.import_module("261217_Pakete_2D").PAKETE
+    if PAKET not in PAKETE:
+        raise SystemExit(f"PAKET {PAKET!r} does not exist, allowed: {list(PAKETE)}")
+    RUNS = PAKETE[PAKET]
 batch = prepare_runs(RUNS)
 df_runs = runs_table(batch)
 print(f"{len(batch)} run(s), all checks passed:")
@@ -455,7 +463,7 @@ for run in batch:
             get_floor(run["sound"], run["floor"]), req, CRSEC_TYPE, MAT_NAMES, run["g2k"], run["qk"], run["max_iter"],
             len(run["lengths"]) - 1, basetype=run["basetype"], alg=run["alg"], results=results,
             mean_gwp=run["mean_gwp"], members_excel=False,
-            min_max_only=run["min_max_only"] and run["basetype"] == "epd")
+            min_max_only=run["min_max_only"])
     except Exception as e:
         traceback.print_exc()
         failed.append((run["nr"], run["label"], repr(e)))
@@ -476,7 +484,7 @@ for nr, label, err in failed:
 
 #-----------------------------------------------------------------------------------------------------------------------
 # SAVE THE EXCEL FILES: one sheet per run (00, 01, ...), last sheet "runs"; a failed run has no sheet, see status in "runs"
-timestamp = datetime.now().strftime("%y%m%d_%H%M")
+timestamp = datetime.now().strftime("%y%m%d_%H%M") + (f"_{PAKET}" if PAKET is not None else "")
 os.makedirs(results_folder, exist_ok=True)
 df_runs["status"] = ["failed" if r["nr"] in [f[0] for f in failed] else "ok" for r in batch]
 run_rows = {run["nr"]: [(row, entry) for row, entry in rows if row["run_nr"] == run["nr"]] for run in batch}

@@ -13,10 +13,13 @@
 # PART 1: SETTINGS (adjust here)
 # ======================================================================================================================
 
+# PAKET: name of a package from 261217_Pakete_1D.py (all 128 combinations, e.g. "rc_rec_simple_epd"); it replaces RUNS
+#        and is added to the result file names. None: the list RUNS below is used
+PAKET = "rc_rib_kbob"
 # True: only check the runs and print the overview table, no optimization
 CHECK_ONLY = False
 # True: additionally save the batch file (every optimized member of every run, incl. infeasible ones)
-SAVE_BATCH = False
+SAVE_BATCH = True
 
 #-----------------------------------------------------------------------------------------------------------------------
 # DEFAULTS: used for every key a run does not set itself
@@ -25,7 +28,9 @@ DEFAULTS = {
     "sound": "mind",            # sound insulation requirement (SIA 181) -> floor structures from 261203_floors.py:
                                 # "mind" (Mindestanforderungen, FLOORS_mind) or "erh" (erhoehte Anf., FLOORS_erh)
     "basetype": "epd",          # data basis: "epd" (product EPDs) or "kbob" (generic KBOB v9.0 values)
-    "alg": "TPE",               # rc sections: "basinhoppin" or "TPE" (wd_rec / wd_rib use their own algorithm)
+    "alg": "TPE",               # rc_rec: "basinhoppin" or "TPE" (wd_rec / wd_rib use their own algorithm)
+                                # rc_rib: "systematic" if the run sets no alg (checks all combinations, max_iter is not
+                                # used), or "TPE"; see ALG_RC_RIB
     "max_iter": 100,             # max. number of iterations per optimization. Higher value leads to better results
     "lengths": [4,5,6,7,8,9,10,11,12],  # system lengths [m], at least 2 values
     "criteria": ["ENV"],        # "ULS", "SLS1" (deflections), "SLS2" (vibrations), "FIRE", "ENV" (all together)
@@ -38,12 +43,12 @@ DEFAULTS = {
                                 # 1 product has no minmin / maxmax (only mean). False: every product x every
                                 # rebar / board (variant "all", much longer runtime).
                                 # Members file: best member per span within each variant (all strength classes,
-                                # materials and t3 cases compete); only for basetype "epd", ignored for "kbob"
+                                # materials and t3 cases compete); same for basetype "epd" and "kbob"
     "mean_gwp": True,           # True: additional "mean sections" (variant "mean"): one per strength class of the
                                 # materials of the run, with the density-weighted mean GWP and the mean density of all
                                 # products of that class (GWP * density = mean CO2 per m3); rebar (B500B) and board
                                 # (C24) are means as well; wd_rib: both t3 cases
-                                # are kept; only for basetype "epd", ignored for "kbob"
+                                # are kept; same for basetype "epd" and "kbob"
 }
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -59,7 +64,7 @@ DEFAULTS = {
 RUNS = [
     {"crsec_type": "rc_rec", "floor": "massiv", "basetype": "epd"},
     {"crsec_type": "rc_rec", "floor": "massiv_Anhydrit", "basetype": "kbob", "system": "Continuous 1D", "sound": "erh"},
-    {"crsec_type": "rc_rib", "floor": "Schuettung", "basetype": "epd"},
+    {"crsec_type": "rc_rib", "floor": "Schuettung", "basetype": "epd", "max_iter":300},
     {"crsec_type": "wd_rec", "floor": "Vollholz", "basetype": "epd"},
     {"crsec_type": "wd_rib", "floor": "Hohlkasten", "basetype": "epd"},
     {"crsec_type": "wd_rec", "floor": "Vollholz_Anhydrit", "basetype": "kbob", "sound": "erh", "use": "Buero", "qk": 3e3},
@@ -113,6 +118,7 @@ MATERIALS = {
 SYSTEMS = ["Simple Beam", "Continuous 1D", "Two span 1D 1D"]
 BASETYPES = ["epd", "kbob"]
 ALGS = ["TPE", "basinhoppin"]
+ALG_RC_RIB = "systematic"  # rc_rib: used if the run does not set alg (struct_optimization.search_rc_rib_systematic)
 CRITERIA = ["ULS", "SLS1", "SLS2", "FIRE", "ENV"]
 OPTIMA = ["GWP", "h"]
 # floor structures (from 261203_floors.py) that fit a cross-section type:
@@ -152,8 +158,9 @@ def check_run(i, entry, run):
         err.append(f"system must be one of {SYSTEMS}, got {run['system']!r}")
     if run["basetype"] not in BASETYPES:
         err.append(f"basetype must be one of {BASETYPES}, got {run['basetype']!r}")
-    if run["alg"] not in ALGS:
-        err.append(f"alg must be one of {ALGS}, got {run['alg']!r}")
+    algs = [ALG_RC_RIB, "TPE"] if crsec == "rc_rib" else ALGS
+    if run["alg"] not in algs:
+        err.append(f"alg of {crsec} must be one of {algs}, got {run['alg']!r}")
     if not (isinstance(run["max_iter"], int) and run["max_iter"] > 0):
         err.append(f"max_iter must be a positive integer, got {run['max_iter']!r}")
     lengths = run["lengths"]
@@ -193,6 +200,7 @@ def check_database(batch):
     for run in batch:
         base, crsec = run["basetype"], run["crsec_type"]
         # CHECK MAIN MATERIALS (same query as plot_dataset)
+        # only EPD: KBOB rows have no MIN_MAX = 1, their min / max is picked from the GWP values (opt_and_plot.pick_min_max)
         min_max_only = run["min_max_only"] and base == "epd"
         for mat_name in run["mat_names"]:
             if (mat_name, base, min_max_only) in checked:
@@ -209,7 +217,7 @@ def check_database(batch):
                  "wd_rib": ("%3_and_5_plywood%", "C24" if base == "epd" else None)}
         mean_extra = {"rc": ("Steel_reinforcing_bar", "B500B"), "wd_rib": ("%3_and_5_plywood%", "C24")}
         key = crsec[:2] if crsec[:2] == "rc" else crsec
-        use_mean = run["mean_gwp"] and base == "epd"
+        use_mean = run["mean_gwp"]
         if key in extra and (key, base, use_mean) not in checked:
             checked.add((key, base, use_mean))
             try:
@@ -230,10 +238,10 @@ def check_database(batch):
 
 def effective_key(run):
     # fingerprint of all settings that change the result; equal keys = duplicate runs
-    # ignored settings are set to None/False: alg for wd, optima for wd_rec, min_max_only and mean_gwp for kbob
+    # ignored settings are set to None/False: alg for wd, optima for wd_rec
     return (run["crsec_type"], run["system"], run["sound"], run["floor"], run["basetype"], run["max_iter"], tuple(run["lengths"]),
             tuple(run["criteria"]), tuple(run["mat_names"]), run["g2k"], run["qk"],
-            run["min_max_only"] and run["basetype"] == "epd", run["mean_gwp"] and run["basetype"] == "epd",
+            run["min_max_only"], run["mean_gwp"],
             None if run["crsec_type"][:2] == "wd" else run["alg"],
             None if run["crsec_type"] == "wd_rec" else tuple(run["optima"]))
 
@@ -244,7 +252,7 @@ def prepare_runs(runs):
         raise SystemExit("No runs defined -> activate at least one entry in RUNS.")
     batch, errors = [], []
     for i, entry in enumerate(runs):  # runs are counted from 0
-        run = {**DEFAULTS, **entry}
+        run = {**DEFAULTS, **({"alg": ALG_RC_RIB} if entry.get("crsec_type") == "rc_rib" else {}), **entry}
         run_errors = check_run(i, entry, run)
         errors += [f"run {i}: {e}" for e in run_errors]
         if run_errors:
@@ -508,6 +516,11 @@ def best_rows(run, run_rows):
 
 #-----------------------------------------------------------------------------------------------------------------------
 # CHECK RUNS (shows only the runs and stops here if anything is wrong)
+if PAKET is not None:
+    PAKETE = importlib.import_module("261217_Pakete_1D").PAKETE
+    if PAKET not in PAKETE:
+        raise SystemExit(f"PAKET {PAKET!r} does not exist, allowed: {list(PAKETE)}")
+    RUNS = PAKETE[PAKET]
 batch = prepare_runs(RUNS)
 df_runs = runs_table(batch)
 print(f"{len(batch)} run(s), all checks passed:")
@@ -535,7 +548,7 @@ for run in batch:
             run["crsec_type"], run["mat_names"], run["g2k"], run["qk"], run["max_iter"], len(run["lengths"]) - 1,
             system=run["system"], alg=run["alg"], basetype=run["basetype"],
             results=results, mean_gwp=run["mean_gwp"], members_excel=False,
-            min_max_only=run["min_max_only"] and run["basetype"] == "epd")
+            min_max_only=run["min_max_only"])
     except Exception as e:
         traceback.print_exc()
         failed.append((run["nr"], run["label"], repr(e)))
@@ -556,7 +569,7 @@ for nr, label, err in failed:
 
 #-----------------------------------------------------------------------------------------------------------------------
 # SAVE THE EXCEL FILES: one sheet per run (00, 01, ...), last sheet "runs"; a failed run has no sheet, see status in "runs"
-timestamp = datetime.now().strftime("%y%m%d_%H%M")
+timestamp = datetime.now().strftime("%y%m%d_%H%M") + (f"_{PAKET}" if PAKET is not None else "")
 os.makedirs(results_folder, exist_ok=True)
 df_runs["status"] = ["failed" if r["nr"] in [f[0] for f in failed] else "ok" for r in batch]
 run_rows = {run["nr"]: [(row, entry) for row, entry in rows if row["run_nr"] == run["nr"]] for run in batch}

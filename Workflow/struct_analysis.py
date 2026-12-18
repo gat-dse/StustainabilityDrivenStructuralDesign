@@ -889,7 +889,10 @@ class RibbedConcrete(SupStrucRibbedConcrete):
         self.bw_bg_r = [di_pb_bw, s_pb_bw, n_pb_bw]  # Shear reinforcement in rib
 
         #Rissmoment und statische Höhe für Platte und Plattenbalken
-        mr_slab = self.b * self.h_f ** 2 / 6  * self.concrete_type.fctm  # Platte (Slab) cracking moment (SIA262:2025, 4.4.1.3: mr = fctm * bh^2/6)
+        #Rissmoment der Platte pro 1 m Breite statt pro Rippenabstand b (vorher: self.b * self.h_f ** 2 / 6),
+        # weil die Plattenbewehrung (Durchmesser, Abstand s) und mu (calc_mu, b = 1) pro Laufmeter gelten.
+        # Vorher war die Mindestbewehrung der Platte um den Faktor b zu gross.
+        mr_slab = 1.0 * self.h_f ** 2 / 6  * self.concrete_type.fctm  # Platte (Slab) cracking moment (SIA262:2025, 4.4.1.3: mr = fctm * bh^2/6)
         mr_pb = self.iy / (self.h - self.z_s) * self.concrete_type.fctm  # Plattenbalken (PB) cracking moment (SIA262:2025, 4.4.1.3: mr = fctm * bh^2/6)
         self.mr_p, self.mr_n = mr_slab, -mr_slab
         self.mr_pb_p = mr_pb
@@ -946,7 +949,7 @@ class RibbedConcrete(SupStrucRibbedConcrete):
         # Berechnung Vu (Querkraftwiderstand charak.) für Platte (Slab) & Plattenbalken
         [self.vu_p, self.vu_n, self.as_bw] = self.calc_shear_resistance('Platte')  #Platte "Querrichtung"
         [self.vu_PB_p, self.vu_PB_n, self.as_PB_bw] = self.calc_shear_resistance('Plattenbalken')  #Rippe Plattenbalken "Längsrichtung"
-        #Bewehrung Rippen vs. Mindestebewerung nach SIA262_2025, Formel (116)
+        #Bewehrung Rippen vs. Mindestebewehrung nach SIA262_2025, Formel (116)
         # SIA 262:2025, Formel (116): rho_w = (A_sw/s) / min(b_w; 400 mm).
         # as_PB_bw ist bereits A_sw/s [m2/m]. Die frueher enthaltene Division durch 0.9*d gehoert
         # nicht zur Formel; sie machte rho_w dimensionsbehaftet und bei d < 0.9 m zu gross, sodass
@@ -967,7 +970,10 @@ class RibbedConcrete(SupStrucRibbedConcrete):
 
         #TODO: Achtung - es fehlt die Spreizbewehrung
         self.joint_surcharge = jnt_srch
-        a_s_tot = self.as_stat_2 * (1 + self.joint_surcharge) / (self.b *1)  #[m3/m2]
+        #Division durch b entfernt (vorher: ... / (self.b * 1)). a_s_tot gilt pro Rippe und Laufmeter, gleich
+        # wie a_brutt; durch b wird erst unten geteilt (co2, ubp, graue_energie). Vorher wurde zweimal durch b geteilt:
+        # CO2 der Bewehrung und Bewehrungsgehalt waren um den Faktor b zu klein.
+        a_s_tot = self.as_stat_2 * (1 + self.joint_surcharge)  # [m3/m'] pro Rippe
 
         # Bewehrungsgehalt Decke (kg Stahl / m3 Beton / m')
         self.Bew_Gehalt = a_s_tot * self.rebar_type.density / (self.h_w * self.b_w + self.h_f * self.b) # [kg CO2 eq / m3]
@@ -978,7 +984,6 @@ class RibbedConcrete(SupStrucRibbedConcrete):
         self.co2 = (self.co2_rebar + self.co2_concrete) #[kgCO2_eq/m2]
         
 
-        # same formula as GWP (incl. the known unit error for rib spacing b != 1 m) -> fix all three together later
         self.ubp_rebar = a_s_tot * self.rebar_type.UBP * self.rebar_type.density/self.b  # [UBP/m2]
         self.ubp_concrete = (self.a_brutt - a_s_tot) * self.concrete_type.UBP * self.concrete_type.density /self.b  # [UBP/m2]
         self.ubp = self.ubp_rebar + self.ubp_concrete
@@ -2156,7 +2161,7 @@ class Slab:
         self.ly = length_y
         self.li_max = max(length_x, length_y)
         self.l_tot = max(length_x, length_y)
-        conn = sqlite3.connect("260625_slab_properties.db")
+        conn = sqlite3.connect("261217_slab_properties.db")  # = 260625 + interpolierte Spannweiten 9, 11, 13, 14, 15 m (nur LL, siehe Spalte QUELLE)
         cursor = conn.cursor()
         # get mechanical properties from database
         result = cursor.execute(

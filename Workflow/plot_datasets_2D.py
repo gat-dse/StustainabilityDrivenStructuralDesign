@@ -34,7 +34,7 @@ def plot_dataset(length_x,length_y, support, database_name, criteria, optima, fl
     # alg: "basinhoppin" or "TPE" (see struct_optimization_2D)
     # results: optional list; one dict per optimized member (incl. infeasible spans with member=None) is appended
     # file_tag: optional suffix of the Excel file name (avoids overwriting when runs share the same name)
-    # mean_gwp: True -> additional "mean sections" (variant "mean", EPD only), see opt_and_plot.get_mean_materials
+    # mean_gwp: True -> additional "mean sections" (variant "mean", EPD and KBOB), see opt_and_plot.get_mean_materials
     # min_max_only: True -> per strength class only "minmin" (lowest GWP concrete + lowest GWP rebar) and "maxmax"
     #               (highest + highest); False -> every concrete x every rebar; same selection as 1D,
     #               see opt_and_plot.VARIANTS
@@ -53,7 +53,7 @@ def plot_dataset(length_x,length_y, support, database_name, criteria, optima, fl
     # To see the old version, run git show a3fc314:Workflow/plot_datasets_2D.py (around lines 49-68).
     for mat_name in mat_names:
         products = opt_and_plot.get_main_selection(cursor, mat_name.strip("'"), basetype, min_max_only,
-                                                   mean_gwp and basetype == "epd")
+                                                   mean_gwp)
         for prod_id_str, mean, variant in products:
             is_mean = mean is not None
             inquiry = ("""
@@ -82,7 +82,7 @@ def plot_dataset(length_x,length_y, support, database_name, criteria, optima, fl
                 concrete.get_design_values()
                 opt_and_plot.apply_mean_material(concrete, mean)
                 # rebar of the same variant: minmin -> lowest GWP, maxmax -> highest GWP, all -> every rebar,
-                # mean -> the mean rebar, kbob -> lowest and highest GWP (see opt_and_plot.get_secondary_selection)
+                # mean -> the mean rebar (see opt_and_plot.get_secondary_selection)
                 # To see the old version, run git show 36ba32b:Workflow/plot_datasets_2D.py (around lines 72–122).
                 for rebar_prod_id, rebar_mean in opt_and_plot.get_secondary_selection(
                         cursor, 'Steel_reinforcing_bar', 'B500B', basetype, variant):

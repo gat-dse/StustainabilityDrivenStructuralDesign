@@ -3,7 +3,7 @@
 Goal: keep the TCC checks in `struct_analysis.py` **superficial** (first-pass comparison of slab variants), but cover the
 critical ones properly and **cite standards only** (no theses). Dynamics, shrinkage, construction stage stay out for
 now. Work happens **directly in this repo** (`Workflow/struct_analysis.py`, class `TCC`); test afterwards with
-`Workflow/261030_Template_Examples_1D.py` (run with `../.venv/bin/python`, system python has no `optuna`; ~6 min).
+`alt/261030_Template_Examples_1D.py` (run with `../.venv/bin/python`, system python has no `optuna`; ~6 min).
 Approach: **step by step** (diagnose → add one check → see effect), not "implement everything and remove later".
 
 Trigger (supervisor Anna): the concrete slab is not fully in compression in some cases → check the stresses at **all 4

@@ -132,7 +132,9 @@ def get_secondary_products(cursor, material, mech_prop, basetype, is_mean):
 #   "maxmax": highest GWP main material + highest GWP rebar / board      (min_max_only = True)
 #   "all":    every main material x every rebar / board                  (min_max_only = False)
 #   "mean":   mean main material + mean rebar / board, one per class     (mean_gwp = True)
-#   "kbob":   KBOB products (one generic product per material), min_max_only and mean_gwp are ignored
+# EPD and KBOB use the same variants. KBOB rows have no MIN_MAX = 1 in the database (only computed for valid EPDs):
+#   pick_min_max then takes the lowest and highest GWP of all KBOB products of the class
+#   "kbob":   old variant (every KBOB product), not created any more; kept to read older result files
 # strength class with only 1 product: no "minmin" / "maxmax" (that product would compete as best AND worst case),
 # it is only used as "mean" (the mean of one product = the product)
 VARIANTS = ["minmin", "mean", "maxmax", "all", "kbob"]
@@ -169,8 +171,6 @@ def get_main_selection(cursor, material, basetype, min_max_only, mean_gwp):
     # material: name without quotes (LIKE pattern for column MATERIAL)
     quote = lambda prod_id: "'" + str(prod_id) + "'"
     rows = get_products_by_gwp(cursor, material, None, basetype)
-    if basetype == "kbob":
-        return [(quote(row[0]), None, "kbob") for row in rows]
     flagged_ids = get_min_max_ids(cursor, material, basetype) if min_max_only else set()
     means = {mean["mech_prop"]: mean for mean in get_mean_materials(cursor, material, None, basetype)}
     selection = []
@@ -298,8 +298,8 @@ def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requireme
                  basetype="epd", results=None, file_tag="", mean_gwp=False, min_max_only=False, members_excel=True):
     # results: optional list; one dict per optimized member (incl. infeasible spans with member=None) is appended
     # file_tag: optional suffix of the Excel file name (avoids overwriting when runs share the same name)
-    # mean_gwp: True -> additional "mean sections" (EPD only): one per strength class of the main materials, rebar
-    #           rsp. board are mean materials as well, see get_mean_materials (KBOB: one product per material, no mean)
+    # mean_gwp: True -> additional "mean sections" (EPD and KBOB): one per strength class of the main materials, rebar
+    #           rsp. board are mean materials as well, see get_mean_materials
     # min_max_only: True -> per strength class only "minmin" (lowest GWP main material + lowest GWP rebar / board)
     #               and "maxmax" (highest + highest), see VARIANTS; False -> every main product x every rebar / board
     # members_excel: False -> no Members_*.xlsx (the templates write their own result file)
@@ -317,7 +317,7 @@ def plot_dataset(lengths, database_name, criteria, optima, floorstruc, requireme
     products = []
     for mat_name in mat_names:
         products += get_main_selection(cursor, mat_name.strip("'"), basetype, min_max_only,
-                                       mean_gwp and basetype == "epd")
+                                       mean_gwp)
     # board of wd_rib: EPD -> C24 (the strength every board is calculated with), KBOB -> any (KBOB has no C24 board)
     board_mech_prop = "C24" if basetype == "epd" else None
     for prod_id_str, mean, variant in products:

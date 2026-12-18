@@ -468,6 +468,11 @@ def rc_rqs(var, add_arg, alg="basinhoppin"):
 
 #OPTIMIZATION OF RIB CONCRETE CROSS-SECTIONS
 #.......................................................................................................................
+# zulässige Rippenabstände b [m] für opt_rc_rib: 1.0, 1.5, ..., 3.5 m. Als Zahl mit Schrittweite (nicht als Kategorie),
+# damit TPE benachbarte Abstände als ähnlich erkennt; mit Kategorien blieb die Suche bei 9 und 12 m teils hängen
+B_MIN_RCRIB, B_MAX_RCRIB, B_STEP_RCRIB = 1.0, 3.5, 0.5
+
+
 def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"):
     # definition of initial values for variables, which are going to be optimized
     h_w0 = m.section.h - m.section.h_f  # start value for height corresponds to 1/20 of system length
@@ -490,7 +495,7 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
     l0 = m.li_max
     b_eff_max = 2 * 0.2 * l0 + b_w0  # max.eff. Breite mit l0 =l für Einfeldträger: 2*beff,i + bw und beff,i,max = 0.2*l0
 
-    var0 = [h_w0, h_f0, di_x_w0, b_w0, b0, di_pb_bw0]
+    var0 = [h_w0, h_f0, di_x_w0, b_w0, b0, di_pb_bw0] #Höhe Steg, Höhe Flanch, Durchmesser Längsbewehrung Steg, Breite Steg, Abstand Rippen, Durchmesser Bügelbewehrung Steg
 
     # define bounds of variables
     # flange height fixed to the minimum (Schallschutz, see h_min_schall)
@@ -513,7 +518,7 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
     #                  +0.03 )
     # bb_w = (max(0.15, b_w_min_c), 0.4)  # rib width between 15 and 40 cm # 15 cm entspricht Mindeststegbreite für R60
 
-    bb = (0.4, 3.8)  # rib spacing between 0.4 and 2.5 m
+    bb = (B_MIN_RCRIB, B_MAX_RCRIB)  # rib spacing, in steps of B_STEP_RCRIB
     #bb = (1.0,
     #     1.0)  # rib spacing between 0.4 und 3.8 m (max Rippenbreite für Einfeldträger, sodass GZT für Platte in Querrichtung i.O.)
 
@@ -532,8 +537,9 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
     add_arg = [m.system, co, st, l0, di_xu, s_xu, di_xo, s_xo, n_x_w, s_pb_bw, n_pb_bw, m.floorstruc,
                m.requirements, to_opt, criterion, m.g2k, m.qk_area, c_nom, phi, xi, jnt_srch]
 
+    # alg: "systematic" -> alle Kombinationen prüfen (search_rc_rib_systematic), sonst TPE mit max_iter Versuchen
 
-    # TPE-Algorithmus mit Optuna
+    # zulässige Werte (für beide Suchen)
 
     BEWEHRUNG_D = [
         0.008, 0.010, 0.012, 0.014,
@@ -545,7 +551,7 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
         0.008, 0.010, 0.012, 0.014, 0.016
     ]
 
-    N_X_W = [1, 2, 3, 4, 5, 6, 7, 8]
+    N_X_W = [1, 2, 3, 4, 5, 6, 7, 8] #Anzahl Bewehrungsstäbe in Rippe unten
 
     N_LAGEN = [1, 2]
     # ggf. vergrössern falls konstruktiv zulässig
@@ -560,6 +566,15 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
         if bdi_pb_bw[0] <= d <= bdi_pb_bw[1]
     ]
 
+    if alg == "systematic":
+        n_b = round((bb[1] - bb[0]) / B_STEP_RCRIB)
+        h_w, h_f, di_x_w, b_w, b, di_pb_bw, n_x_w, n_lagen = search_rc_rib_systematic(
+            add_arg, h_fix, bh_w, bb_w, [bb[0] + i * B_STEP_RCRIB for i in range(n_b + 1)], di_x_w_kandidaten,
+            di_pb_bw_kandidaten, N_X_W, N_LAGEN)
+        return struct_analysis.RibbedConcrete(co, st, l0, b, b_w, h_f + h_w, h_f, di_xu, s_xu, di_xo, s_xo, di_x_w, n_x_w,
+                                              di_pb_bw, s_pb_bw, n_pb_bw, n_lagen, phi, c_nom, xi, jnt_srch)
+
+    # TPE-Algorithmus mit Optuna
 
     def objective_rib(trial):
 
@@ -588,7 +603,7 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
             "b",
             bb[0],
             bb[1],
-            step=0.1
+            step=B_STEP_RCRIB
         )
 
         di_x_w = trial.suggest_categorical(
@@ -647,7 +662,8 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
         ),
 
         "b_w": round(b_w0 / 0.01) * 0.01,
-        "b": round(b0 / 0.01) * 0.01,
+        # start value on the grid bb[0] + k * B_STEP_RCRIB and within the bounds
+        "b": min(max(bb[0] + round((b0 - bb[0]) / B_STEP_RCRIB) * B_STEP_RCRIB, bb[0]), bb[1]),
 
         "di_pb_bw": min(
             di_pb_bw_kandidaten,
@@ -672,6 +688,8 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
     di_pb_bw = study.best_params["di_pb_bw"]
     n_x_w = study.best_params["n_x_w"]
     n_lagen = study.best_params["n_lagen"]
+    if n_lagen == 2 and n_x_w == 1:  # wie in rc_rib_rqs: ein einzelner Stab liegt immer in einer Lage
+        n_lagen = 1
 
     optimized_section = struct_analysis.RibbedConcrete(co, st, l0, b, b_w, h_f + h_w, h_f, di_xu, s_xu, di_xo, s_xo,
                                                        di_x_w, n_x_w, di_pb_bw, s_pb_bw, n_pb_bw, n_lagen, phi, c_nom, xi,
@@ -679,6 +697,115 @@ def opt_rc_rib(m, to_opt="GWP", criterion="ULS", max_iter=100, alg="basinhoppin"
     # print(l0,round(b,5),round(b_w,5), round(h_w,5), round(h_f,5), di_x_w)
 
     return optimized_section
+
+
+def search_rc_rib_systematic(add_arg, h_f, bh_w, bb_w, b_values, di_x_w_values, di_pb_bw_values, n_x_w_values,
+                             n_lagen_values):
+    # SYSTEMATISCHE SUCHE (alg = "systematic"): prüft alle Kombinationen aus Rippenabstand b, Stabdurchmesser, Anzahl
+    # Stäbe, Lagen und Bügeldurchmesser. Kein Zufall, max_iter wird nicht verwendet. Pro Kombination werden direkt
+    # bestimmt:
+    #   b_w: kleinste Rippenbreite (auf 1 cm aufgerundet), in der die Bewehrung Platz hat (rib_b_w_required);
+    #        bis 3 cm breiter nur, wenn damit keine Steghöhe zulässig (oder besser als das bisherige Resultat) ist
+    #   h_w: kleinste Steghöhe (1-cm-Schritte), die alle Nachweise erfüllt (gleiche Nachweise wie TPE: rc_rib_rqs)
+    # return: [h_w, h_f, di_x_w, b_w, b, di_pb_bw, n_x_w, n_lagen] des Querschnitts mit dem kleinsten GWP (rsp. h)
+    concrete, reinfsteel, l0, di_xu, s_xu, di_xo, s_xo = add_arg[1:8]
+    s_pb_bw, n_pb_bw = add_arg[9], add_arg[10]
+    to_opt, c_nom, phi, xi, jnt_srch = add_arg[13], add_arg[17], add_arg[18], add_arg[19], add_arg[20]
+    i_min, i_max = round(bh_w[0] * 100), round(bh_w[1] * 100)  # Steghöhe in cm
+
+    def build(i_h, combi):
+        di_x_w, b_w, b, di_pb_bw, n_x_w, n_lagen = combi
+        return struct_analysis.RibbedConcrete(concrete, reinfsteel, l0, b, b_w, h_f + i_h / 100, h_f, di_xu, s_xu,
+                                              di_xo, s_xo, di_x_w, n_x_w, di_pb_bw, s_pb_bw, n_pb_bw, n_lagen, phi,
+                                              c_nom, xi, jnt_srch)
+
+    def target(i_h, combi):
+        # Zielwert ohne Strafwerte: GWP oder Höhe des Querschnitts
+        section = build(i_h, combi)
+        return section.co2 if to_opt == "GWP" else section.h
+
+    def objective(i_h, combi):
+        # Zielwert inkl. Strafwerte für nicht erfüllte Nachweise
+        di_x_w, b_w, b, di_pb_bw, n_x_w, n_lagen = combi
+        return rc_rib_rqs([i_h / 100, h_f, di_x_w, b_w, b, di_pb_bw, n_x_w, n_lagen], add_arg, alg="TPE")
+
+    def is_feasible(i_h, combi):
+        # alle Nachweise erfüllt <=> keine Strafwerte (1e-6: nur Rundung der Gleitkommazahlen)
+        return objective(i_h, combi) <= target(i_h, combi) * (1 + 1e-6)
+
+    def is_ductile(i_h, combi):
+        # Mindestbewehrung der Rippe: Biegewiderstand >= Rissmoment (wird mit zunehmender Höhe ungünstiger)
+        section = build(i_h, combi)
+        return section.mu_max >= section.mr_pb_p
+
+    def highest_better(combi, best_value):
+        # grösste Steghöhe [cm], mit der die Kombination noch besser wäre als best_value, None: keine
+        # (GWP und Höhe nehmen linear mit der Steghöhe zu)
+        low, high = target(i_min, combi), target(i_max, combi)
+        if low >= best_value:
+            return None
+        if high < best_value:
+            return i_max
+        i_h = min(i_min + math.ceil((best_value - low) / (high - low) * (i_max - i_min)), i_max)
+        while target(i_h, combi) >= best_value:
+            i_h -= 1
+        return i_h
+
+    def smallest_height(combi, top):
+        # kleinste zulässige Steghöhe [cm] <= top durch Halbieren, None: keine zulässig. Alle Nachweise werden mit der
+        # Höhe günstiger ausser der Mindestbewehrung -> zuerst die grösste Höhe suchen, die diese noch erfüllt
+        if not is_feasible(top, combi):
+            if is_ductile(top, combi) or not is_ductile(i_min, combi):
+                return None
+            low, high = i_min, top  # low: Mindestbewehrung erfüllt, high: nicht erfüllt
+            while high - low > 1:
+                mid = (low + high) // 2
+                if is_ductile(mid, combi):
+                    low = mid
+                else:
+                    high = mid
+            top = low
+            if not is_feasible(top, combi):
+                return None
+        low, high = i_min - 1, top
+        while high - low > 1:
+            mid = (low + high) // 2
+            if is_feasible(mid, combi):
+                high = mid
+            else:
+                low = mid
+        return high
+
+    def b_w_min(di_x_w, n_x_w, di_pb_bw, n_lagen):
+        # kleinste Rippenbreite [cm], auf 1 cm aufgerundet
+        b_w = max(rib_b_w_required(c_nom, di_x_w, n_x_w, di_pb_bw, n_lagen), bb_w[0])
+        return math.ceil(round(b_w * 100, 6))
+
+    best_value, best = math.inf, None
+    for b, di_pb_bw, di_x_w, n_x_w, n_lagen in itertools.product(sorted(b_values, reverse=True), di_pb_bw_values,
+                                                                 sorted(di_x_w_values, reverse=True), n_x_w_values,
+                                                                 n_lagen_values):
+        if n_x_w == 1 and n_lagen == 2:  # ein einzelner Stab liegt immer in einer Lage
+            continue
+        i_b_w = b_w_min(di_x_w, n_x_w, di_pb_bw, n_lagen)
+        for i in range(i_b_w, min(i_b_w + 3, round(bb_w[1] * 100)) + 1):
+            combi = (di_x_w, i / 100, b, di_pb_bw, n_x_w, n_lagen)
+            top = highest_better(combi, best_value)
+            if top is None:  # kann nicht besser werden als das bisher beste Resultat -> überspringen
+                break
+            i_h = smallest_height(combi, top)
+            if i_h is not None:
+                best_value = target(i_h, combi)
+                best = [i_h / 100, h_f, di_x_w, i / 100, b, di_pb_bw, n_x_w, n_lagen]
+                break
+
+    if best is None:
+        # kein zulässiger Querschnitt: der mit den kleinsten Strafwerten bei grösster Höhe (wird als unzulässig ausgegeben)
+        candidates = [(d, b_w_min(d, n, bg, l) / 100, b, bg, n, l) for b, d, n, l, bg in itertools.product(
+            b_values, di_x_w_values, n_x_w_values, n_lagen_values, di_pb_bw_values) if not (n == 1 and l == 2)]
+        d, b_w, b, bg, n, l = min((c for c in candidates if c[1] <= bb_w[1]), key=lambda c: objective(i_max, c))
+        best = [bh_w[1], h_f, d, b_w, b, bg, n, l]
+    return best
 
 
 # inner function for optimizing reinforced concrete section
@@ -997,7 +1124,8 @@ def failed_checks(member):
 
     if section_type == "rc_rib":
         di_x_w, n_x_w, n_lagen = section.bw_r
-        if section.b_w < rib_b_w_required(section.c_nom, di_x_w, n_x_w, section.bw_bg_r[0], n_lagen):
+        # Toleranz 1e-9 m: b_w genau gleich gross wie erforderlich gilt als erfüllt (Rundung der Gleitkommazahlen)
+        if section.b_w + 1e-9 < rib_b_w_required(section.c_nom, di_x_w, n_x_w, section.bw_bg_r[0], n_lagen):
             failed.append("b_w")
     return failed
 
